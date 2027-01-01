@@ -298,7 +298,22 @@ fn settle_session_with(
     mut refresh: impl FnMut(&Path, &rusqlite::Connection) -> Result<()>,
 ) -> Result<bool> {
     let outcome = settle_in_store(coven_home, conn, session_id, artifact)?;
-    if outcome.closed_by_caller {
+    let copy_revision_behind = match outcome.presence {
+        ledger::SessionCallPresence::None => false,
+        ledger::SessionCallPresence::ClosedOnly => ledger::copy_revision_is_behind(conn)?,
+        ledger::SessionCallPresence::Open if outcome.closed_by_caller => true,
+        ledger::SessionCallPresence::Open if outcome.session_is_terminal => {
+            ledger::copy_revision_is_behind(conn)?
+        }
+        ledger::SessionCallPresence::Open => false,
+    };
+    if ledger::settlement_copy_action(
+        outcome.presence,
+        outcome.closed_by_caller,
+        outcome.session_is_terminal,
+        copy_revision_behind,
+    ) == ledger::SettlementCopyAction::Refresh
+    {
         ledger::warn_stale_copy(refresh(coven_home, conn));
     }
     Ok(outcome.closed_by_caller)
@@ -2091,5 +2106,70 @@ mod tests {
             .unwrap()
         );
         assert_eq!(refreshes, 1);
+    }
+
+    /// Reproduces #2341 deterministically: the first settler (e.g. exit worker)
+    /// commits cancellation in SQLite and stalls before publishing the JSON
+    /// copy. The second settler (e.g. Stop handler) must reconcile the copy
+    /// before returning so a direct file read never observes `running`.
+    #[test]
+    fn second_settler_publishes_stale_copy_when_first_settler_pauses_before_publication() {
+        let home = Home::new();
+        home.session("sess-race", "killed");
+        let call_id = home.call("sess-race");
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "running"
+        );
+
+        let (committed_tx, committed_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first_home = home.path().to_path_buf();
+
+        let first = std::thread::spawn(move || {
+            let conn = crate::store::open_store(&crate::api::store_path(&first_home)).unwrap();
+            settle_session_with(&first_home, &conn, "sess-race", None, |path, conn| {
+                committed_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                ledger::refresh_copy(path, conn)
+            })
+            .unwrap()
+        });
+
+        committed_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("first settler committed cancellation");
+
+        // Before the second settler runs, SQLite is cancelled while the JSON
+        // copy still reports `running` and lags by one revision.
+        assert_eq!(home.stored(&call_id).status, "cancelled");
+        assert!(ledger::copy_revision_is_behind(&home.conn).unwrap());
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "running"
+        );
+
+        // Second settler (Stop) sees the already-closed call, reconciles the
+        // lagging copy before returning, and reports `false` (exact-once).
+        let second_changed = settle_session(home.path(), &home.conn, "sess-race", None).unwrap();
+        assert!(!second_changed, "only the winning writer reports changed");
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+
+        let direct = load_file(&calls_path(home.path())).unwrap().calls;
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, call_id);
+        assert_eq!(direct[0].status, "cancelled");
+        assert_eq!(direct[0].ended_at.as_deref(), Some(ENDED));
+
+        release_tx.send(()).unwrap();
+        assert!(
+            first.join().expect("first settler joined"),
+            "first settler won the SQLite close"
+        );
+        assert!(!ledger::copy_revision_is_behind(&home.conn).unwrap());
+        assert_eq!(
+            load_file(&calls_path(home.path())).unwrap().calls[0].status,
+            "cancelled"
+        );
     }
 }

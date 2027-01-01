@@ -444,6 +444,58 @@ fn session_call_presence_classifies_none_open_closed_and_mixed_sessions() {
 }
 
 #[test]
+fn settlement_copy_action_reconciles_closed_calls_only_when_copy_lags() {
+    use SessionCallPresence::{ClosedOnly, None as Absent, Open};
+    use SettlementCopyAction::{Refresh, Skip};
+
+    for (presence, closed_by_caller, terminal, behind, expected) in [
+        // Winning writer always refreshes.
+        (Open, true, true, true, Refresh),
+        (Open, true, true, false, Refresh),
+        // Unrelated session never refreshes even if another call lags.
+        (Absent, false, false, true, Skip),
+        (Absent, false, true, true, Skip),
+        (Absent, false, false, false, Skip),
+        // Live / non-terminal open call never refreshes.
+        (Open, false, false, true, Skip),
+        (Open, false, false, false, Skip),
+        // Open call that lost a concurrent close on a terminal session reconciles when behind.
+        (Open, false, true, true, Refresh),
+        (Open, false, true, false, Skip),
+        // Already-closed call reconciles only when the copy revision lags.
+        (ClosedOnly, false, false, true, Refresh),
+        (ClosedOnly, false, true, true, Refresh),
+        (ClosedOnly, false, false, false, Skip),
+        (ClosedOnly, false, true, false, Skip),
+    ] {
+        assert_eq!(
+            settlement_copy_action(presence, closed_by_caller, terminal, behind),
+            expected,
+            "presence={presence:?} closed={closed_by_caller} terminal={terminal} behind={behind}"
+        );
+    }
+}
+
+#[test]
+fn copy_revision_is_behind_detects_unpublished_store_close_without_opening_file() {
+    let home = home();
+    let conn = store(home.path());
+    record(home.path(), &conn, &call("c-1", "running", Some("s-1"))).unwrap();
+    assert!(!copy_revision_is_behind(&conn).unwrap());
+
+    let closing = Closing {
+        status: CovenCallStatus::Cancelled,
+        ended_at: AT,
+        artifact: None,
+        artifact_truncated: false,
+    };
+    assert!(close_session_call(&conn, "s-1", &closing).unwrap());
+    // Replace the copy with invalid JSON to prove the revision check never reads it.
+    fs::write(calls_path(home.path()), "{ not json").unwrap();
+    assert!(copy_revision_is_behind(&conn).unwrap());
+}
+
+#[test]
 fn a_record_made_during_an_interrupted_import_follows_the_entire_history() {
     let home = home();
     let mut expected: Vec<_> = (0..=IMPORT_BATCH)

@@ -159,6 +159,48 @@ pub(super) fn session_call_presence(
     })
 }
 
+/// Whether `settle_session` must reconcile the compatibility copy after
+/// inspecting or closing a session's call in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettlementCopyAction {
+    /// No call for this session changed or awaits copy publication.
+    Skip,
+    /// Acquire the copy lock and publish if the copy still lags the store.
+    Refresh,
+}
+
+/// Decide whether a settlement call must reconcile the compatibility copy.
+///
+/// A writer that closed the call always publishes. A second writer that sees an
+/// already-closed call (or lost the close race on a terminal session) reconciles
+/// only when the store's revision is ahead of `copied_revision`, closing the
+/// window between a concurrent winner's SQLite commit and its file rename.
+pub(super) fn settlement_copy_action(
+    presence: SessionCallPresence,
+    closed_by_caller: bool,
+    session_is_terminal: bool,
+    copy_revision_behind: bool,
+) -> SettlementCopyAction {
+    if closed_by_caller {
+        return SettlementCopyAction::Refresh;
+    }
+    match presence {
+        SessionCallPresence::None => SettlementCopyAction::Skip,
+        SessionCallPresence::ClosedOnly if copy_revision_behind => SettlementCopyAction::Refresh,
+        SessionCallPresence::Open if session_is_terminal && copy_revision_behind => {
+            SettlementCopyAction::Refresh
+        }
+        SessionCallPresence::Open | SessionCallPresence::ClosedOnly => SettlementCopyAction::Skip,
+    }
+}
+
+/// Whether the store has committed a change that has not yet been recorded as
+/// copied to the compatibility file. Pure SQLite read; never opens the file.
+pub(super) fn copy_revision_is_behind(conn: &Connection) -> Result<bool> {
+    let state = copy_state(conn)?;
+    Ok(state.revision != state.copied_revision)
+}
+
 /// Close the `running` call of `session_id`. Returns whether one changed.
 pub(super) fn close_session_call(
     conn: &Connection,
