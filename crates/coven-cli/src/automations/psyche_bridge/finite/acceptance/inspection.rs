@@ -18,7 +18,19 @@ pub(super) fn inspect(
     requested: Option<u8>,
 ) -> Result<Value> {
     let tx = conn.unchecked_transaction()?;
-    let definition = store::get_definition(&tx, automation)?.context("missing automation")?;
+    let (_, view) = selected(&tx, automation, revision, requested)?;
+    tx.commit()?;
+    Ok(view)
+}
+
+/// Share the signed selection and caller's snapshot with the sample reader.
+pub(super) fn selected(
+    tx: &Transaction<'_>,
+    automation: &str,
+    revision: u64,
+    requested: Option<u8>,
+) -> Result<(Terms, Value)> {
+    let definition = store::get_definition(tx, automation)?.context("missing automation")?;
     let hash = definition
         .definition_digest
         .context("missing definition digest")?;
@@ -41,7 +53,7 @@ pub(super) fn inspect(
             && serde_json::to_value(def.status)? == definition.status
             && migration::lifecycle_state(&definition.status) == definition.lifecycle_state
             && reference.strip_prefix(FINITE_REFERENCE).is_some_and(valid)
-            && schema::has(&tx, Adjunct::Finite)?,
+            && schema::has(tx, Adjunct::Finite)?,
         "invalid selection"
     );
     // (kind, operation) is unique. Never fall back to another agreement
@@ -51,7 +63,7 @@ pub(super) fn inspect(
         [&reference],
         |row| row.get(0),
     )?;
-    let (terms, revoked) = retained(&tx, &fingerprint)?;
+    let (terms, revoked) = retained(tx, &fingerprint)?;
     let accepted = terms
         .registration
         .as_ref()
@@ -61,10 +73,10 @@ pub(super) fn inspect(
             && accepted.reference == reference
             && accepted.automation_revision <= revision
             && (accepted.automation_revision != revision || terms.definition == hash)
-            && owner_grants::read_owner_principal_id(&tx)?.as_ref() == Some(&terms.principal),
+            && owner_grants::read_owner_principal_id(tx)?.as_ref() == Some(&terms.principal),
         "foreign registration"
     );
-    let (proposal, receipt) = verify_registration(&tx, &terms)?;
+    let (proposal, receipt) = verify_registration(tx, &terms)?;
     let current = usize::try_from(terms.revision)?;
     let chain = proposal["binding"]["candidate"]["chain"]
         .as_array()
@@ -80,14 +92,15 @@ pub(super) fn inspect(
         (1..=current).contains(&wanted),
         "unknown agreement revision"
     );
-    let view = if wanted == current {
-        projection(&tx, revision, &terms, revoked, &proposal, &receipt)?
+    if wanted == current {
+        let view = projection(tx, revision, &terms, revoked, &proposal, &receipt)?;
+        Ok((terms, view))
     } else {
         // The only locator comes from the authenticated, selected chain.
         // Reopen the prior decision under its own signature and verify the
         // entire prefix. Never cross into another automation or principal.
         let pin = pin(&chain[wanted - 1], "fingerprint")?;
-        let (prior, stopped) = retained(&tx, &pin)?;
+        let (prior, stopped) = retained(tx, &pin)?;
         ensure!(
             prior.root == terms.root
                 && prior.automation == automation
@@ -99,15 +112,14 @@ pub(super) fn inspect(
                     .is_some_and(|r| r.automation_revision < accepted.automation_revision),
             "different agreement"
         );
-        let (before, confirmed) = verify_registration(&tx, &prior)?;
+        let (before, confirmed) = verify_registration(tx, &prior)?;
         ensure!(
             before["binding"]["candidate"]["chain"] == json!(&chain[..wanted]),
             "changed prefix"
         );
-        projection(&tx, revision, &prior, stopped, &before, &confirmed)?
-    };
-    tx.commit()?;
-    Ok(view)
+        let view = projection(tx, revision, &prior, stopped, &before, &confirmed)?;
+        Ok((prior, view))
+    }
 }
 
 fn projection(

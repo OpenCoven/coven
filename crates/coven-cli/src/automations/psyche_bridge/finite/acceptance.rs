@@ -3,6 +3,7 @@
 //! projection. Registration and consumption commit together or both roll back.
 mod inspection;
 mod lifecycle;
+mod samples;
 use super::*;
 use crate::automations::{owner_grants, threads_decisions as threads};
 use threads::protected::{self, FINITE_PROFILE as PROFILE};
@@ -68,6 +69,13 @@ enum Command {
         expected_revision: u64,
         #[serde(default, deserialize_with = "inspection::supplied_revision")]
         agreement_revision: Option<u8>,
+    },
+    #[serde(rename = "coven.automations.psyche.finite.samples.v1")]
+    Samples {
+        automation_id: String,
+        expected_revision: u64,
+        agreement_revision: u8,
+        expected_fingerprint: String,
     },
     #[serde(rename = "coven.automations.psyche.finite.status.v1")]
     Status {
@@ -500,6 +508,19 @@ pub(in crate::automations::psyche_bridge) fn execute(
             expected_revision,
             agreement_revision,
         } => inspection::inspect(conn, &automation_id, expected_revision, agreement_revision),
+        Command::Samples {
+            automation_id,
+            expected_revision,
+            agreement_revision,
+            expected_fingerprint,
+        } => samples::inspect(
+            conn,
+            &home,
+            &automation_id,
+            expected_revision,
+            agreement_revision,
+            &expected_fingerprint,
+        ),
         Command::Status {
             ticket,
             expected_principal_id,
