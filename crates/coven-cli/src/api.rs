@@ -1393,6 +1393,22 @@ fn route_request(
                 })),
             )
         }
+        (_, path)
+            if (path == "/internal/native-agent/turns"
+                || path == "/internal/native-agent/conversations/inspect"
+                || path == "/internal/native-agent/invocations/inspect")
+                && !authority.allows_native_agent_experiment() =>
+        {
+            api_error(
+                403,
+                "transport_forbidden",
+                "Internal native-agent experiment routes require the owner-gated local IPC transport.",
+                Some(json!({
+                    "requiredAuthority": "owner_local_ipc",
+                    "writeApplied": false,
+                })),
+            )
+        }
         #[cfg(feature = "threads-test-clock")]
         (_, "/internal/ward/power-loss") if !authority.allows_ward_proposal_access() => api_error(
             403,
@@ -1492,6 +1508,15 @@ fn route_request(
         }
         #[cfg(feature = "threads-test-clock")]
         ("POST", "/internal/ward/power-loss") => ward_power_loss_fixture_response(coven_home, body),
+        ("POST", "/internal/native-agent/turns") => {
+            crate::native_agent_experiment::handle_turn_request(coven_home, body)
+        }
+        ("POST", "/internal/native-agent/conversations/inspect") => {
+            crate::native_agent_experiment::handle_inspect_conversation(coven_home, body)
+        }
+        ("POST", "/internal/native-agent/invocations/inspect") => {
+            crate::native_agent_experiment::handle_inspect_invocation(coven_home, body)
+        }
         ("GET", "/skills") => json_response(200, &crate::cockpit_sources::scan_skills(coven_home)?),
         ("GET", p) if p.starts_with("/skills/eval-loop/") && !p.ends_with("/run") => {
             let familiar_id = p.trim_start_matches("/skills/eval-loop/");

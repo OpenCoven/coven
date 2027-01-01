@@ -80,6 +80,7 @@ const HELP_GROUPS: &[HelpGroupSpec] = &[
         title: "Start and launch",
         commands: &[
             HelpCommandSpec::new("doctor", "/cli/doctor"),
+            HelpCommandSpec::new("bootstrap", "/cli/doctor"),
             HelpCommandSpec::new("setup", "/reference/cli-setup"),
             HelpCommandSpec::new("run", "/cli/run"),
             HelpCommandSpec::new("sessions", "/cli/sessions"),

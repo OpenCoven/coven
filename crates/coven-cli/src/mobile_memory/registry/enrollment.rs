@@ -675,4 +675,255 @@ mod tests {
             assert!(!path(&registry.path).unwrap().exists());
         }
     }
+
+    #[test]
+    fn startup_deadline_before_recovery_admission_preserves_journal_and_recovers_on_clean_restart()
+    {
+        use super::super::super::store_lock::{
+            during_startup, observe_wait_phases, process_mutex_for, ObservedWait, StoreLockKind,
+            StoreLockWaitPhase,
+        };
+        for wait_phase in [
+            StoreLockWaitPhase::FileLock,
+            StoreLockWaitPhase::ProcessMutex,
+        ] {
+            for device_written in [false, true] {
+                let cut = Cut::staged(true);
+                atomic_replace_private(&cut.keys_path(), &cut.after_keys).unwrap();
+                if device_written {
+                    atomic_replace_private(&cut.registry.path, &cut.after_registry).unwrap();
+                }
+                let journal_path = path(&cut.registry.path).unwrap();
+                assert!(journal_path.exists(), "staged cut omitted recovery journal");
+                let before_devices = fs::read(&cut.registry.path).unwrap();
+                let before_keys = fs::read(cut.keys_path()).unwrap();
+                let key_lock_path = cut
+                    .registry
+                    .path
+                    .parent()
+                    .unwrap()
+                    .join(".authorization-keys.lock");
+
+                let held_file = (wait_phase == StoreLockWaitPhase::FileLock).then(|| {
+                    let file = crate::state_lock::open_lock_file(&key_lock_path).unwrap();
+                    file.lock_exclusive().unwrap();
+                    file
+                });
+                let held_process = (wait_phase == StoreLockWaitPhase::ProcessMutex)
+                    .then(|| process_mutex_for(&key_lock_path).lock_blocking().unwrap());
+
+                let worker_home = cut._home.path().to_owned();
+                let (phase_tx, phase_rx) = std::sync::mpsc::sync_channel(4);
+                let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+                let worker = std::thread::spawn(move || {
+                    let _observer = observe_wait_phases(phase_tx);
+                    let result = during_startup(|| DeviceRegistry::load(&worker_home));
+                    let outcome = match result {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err((
+                            error.is::<InitialEnrollmentUncertain>(),
+                            format!("{error:#}"),
+                        )),
+                    };
+                    let _ = done_tx.send(outcome);
+                });
+
+                let observed = phase_rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("expected authorization-key wait before recovery admission");
+                let (is_uncertain, error) = done_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("pre-admission startup wait did not expire promptly")
+                    .expect_err("contended pre-admission startup must fail");
+                if let Some(file) = held_file {
+                    FileExt::unlock(&file).unwrap();
+                }
+                drop(held_process);
+                worker.join().unwrap();
+
+                assert_eq!(
+                    observed,
+                    ObservedWait {
+                        kind: StoreLockKind::AuthorizationKeys,
+                        phase: wait_phase,
+                    }
+                );
+                assert!(
+                    is_uncertain,
+                    "pre-admission refusal lost InitialEnrollmentUncertain: {error}"
+                );
+                assert!(
+                    error.contains("deadline")
+                        && error.contains("store=authorization-keys")
+                        && error.contains(&format!("wait={}", wait_phase.label())),
+                    "unexpected pre-admission deadline diagnostic: {error}"
+                );
+                assert!(
+                    journal_path.exists(),
+                    "deadline expiry before recovery admission removed the recovery journal"
+                );
+                assert_eq!(fs::read(&cut.registry.path).unwrap(), before_devices);
+                assert_eq!(fs::read(cut.keys_path()).unwrap(), before_keys);
+
+                // Clean restart on the same profile without replaying enrollment.
+                let recovered = during_startup(|| cut.recover()).unwrap();
+                assert!(
+                    !journal_path.exists(),
+                    "clean restart after pre-admission refusal left journal behind"
+                );
+                assert_eq!(
+                    fs::read(&cut.registry.path).unwrap(),
+                    if device_written {
+                        cut.after_registry.clone()
+                    } else {
+                        cut.before_registry.clone()
+                    }
+                );
+                assert_eq!(
+                    fs::read(cut.keys_path()).ok(),
+                    if device_written {
+                        Some(cut.after_keys.clone())
+                    } else {
+                        cut.before_keys.clone()
+                    }
+                );
+                assert_eq!(
+                    recovered.device(cut.target.device.id).unwrap().is_some(),
+                    device_written
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_deadline_after_journal_removal_fails_first_restart_and_clean_restart_recovers_exact_images(
+    ) {
+        use super::super::super::store_lock::{
+            during_startup, observe_wait_phases, process_mutex_for, ObservedWait, StoreLockKind,
+            StoreLockWaitPhase,
+        };
+        for (wait_phase, prior_keys, device_written) in [
+            (StoreLockWaitPhase::FileLock, false, false),
+            (StoreLockWaitPhase::FileLock, true, false),
+            (StoreLockWaitPhase::FileLock, false, true),
+            (StoreLockWaitPhase::FileLock, true, true),
+            (StoreLockWaitPhase::ProcessMutex, true, false),
+            (StoreLockWaitPhase::ProcessMutex, true, true),
+        ] {
+            let cut = Cut::staged(prior_keys);
+            atomic_replace_private(&cut.keys_path(), &cut.after_keys).unwrap();
+            if device_written {
+                atomic_replace_private(&cut.registry.path, &cut.after_registry).unwrap();
+            }
+            let journal_path = path(&cut.registry.path).unwrap();
+            assert!(journal_path.exists(), "staged cut omitted recovery journal");
+            let key_lock_path = cut
+                .registry
+                .path
+                .parent()
+                .unwrap()
+                .join(".authorization-keys.lock");
+
+            let (phase_hold, entered) = startup_recovery_phase::hold_at(
+                &cut.registry.path,
+                StartupRecoveryPhase::AfterJournalRemoval,
+            );
+            let worker_home = cut._home.path().to_owned();
+            let (wait_tx, wait_rx) = std::sync::mpsc::sync_channel(4);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let _observer = observe_wait_phases(wait_tx);
+                let result = during_startup(|| DeviceRegistry::load(&worker_home));
+                let outcome = match result {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err((
+                        error.is::<InitialEnrollmentUncertain>(),
+                        error.to_string(),
+                        format!("{error:#}"),
+                    )),
+                };
+                let _ = done_tx.send(outcome);
+            });
+
+            entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker did not reach AfterJournalRemoval phase");
+            assert!(
+                !journal_path.exists(),
+                "journal was still present at AfterJournalRemoval"
+            );
+
+            // Contend authorization-key admission ONLY after recovery removed the journal.
+            let held_file = (wait_phase == StoreLockWaitPhase::FileLock).then(|| {
+                let file = crate::state_lock::open_lock_file(&key_lock_path).unwrap();
+                file.lock_exclusive().unwrap();
+                file
+            });
+            let held_process = (wait_phase == StoreLockWaitPhase::ProcessMutex)
+                .then(|| process_mutex_for(&key_lock_path).lock_blocking().unwrap());
+            drop(phase_hold);
+
+            let observed = wait_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("expected authorization-key wait after journal removal");
+            let (is_uncertain, top_error, full_error) = done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("post-journal-removal startup wait did not expire promptly")
+                .expect_err("first restart must fail when post-recovery key admission expires");
+            if let Some(file) = held_file {
+                FileExt::unlock(&file).unwrap();
+            }
+            drop(held_process);
+            worker.join().unwrap();
+
+            assert_eq!(
+                observed,
+                ObservedWait {
+                    kind: StoreLockKind::AuthorizationKeys,
+                    phase: wait_phase,
+                }
+            );
+            assert!(
+                !is_uncertain,
+                "post-recovery key lock expiry should not report InitialEnrollmentUncertain: {full_error}"
+            );
+            assert!(
+                full_error.contains("deadline")
+                    && full_error.contains("store=authorization-keys")
+                    && full_error.contains(&format!("wait={}", wait_phase.label())),
+                "unexpected post-journal-removal deadline diagnostic: {full_error}"
+            );
+            if wait_phase == StoreLockWaitPhase::ProcessMutex {
+                assert!(
+                    top_error.contains("mobile authorization-key store lock unavailable"),
+                    "missing key-store context on process wait: {top_error}"
+                );
+            }
+            assert!(!journal_path.exists());
+
+            // Subsequent clean restart on the SAME profile without replaying enrollment.
+            let recovered = during_startup(|| cut.recover()).unwrap();
+            assert!(!journal_path.exists());
+            assert_eq!(
+                fs::read(&cut.registry.path).unwrap(),
+                if device_written {
+                    cut.after_registry.clone()
+                } else {
+                    cut.before_registry.clone()
+                }
+            );
+            assert_eq!(
+                fs::read(cut.keys_path()).ok(),
+                if device_written {
+                    Some(cut.after_keys.clone())
+                } else {
+                    cut.before_keys.clone()
+                }
+            );
+            assert_eq!(
+                recovered.device(cut.target.device.id).unwrap().is_some(),
+                device_written
+            );
+        }
+    }
 }

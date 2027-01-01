@@ -3,63 +3,24 @@
 //! Conditional `GET` responses (#1153) normally execute the full SQLite query,
 //! serialize the JSON body (~1.4 MB on active profiles), and BLAKE3-hash it
 //! before returning `304 Not Modified`. For unchanged `GET /sessions` and
-//! `GET /api/v1/sessions` polls, inspecting the SQLite database file header
-//! (`file_change_counter`), WAL header, and SHM `WalIndexHdr` detects any local
-//! or external SQLite commit in microseconds so matching `If-None-Match` polls
-//! short-circuit directly to `304 Not Modified`.
+//! `GET /api/v1/sessions` polls, observing SQLite's `PRAGMA data_version`
+//! through the daemon's pooled read-only observer connection detects any local
+//! or external SQLite commit without opening or closing `.sqlite3`, `-wal`, or
+//! `-shm` files outside SQLite (which on POSIX releases `fcntl` advisory locks
+//! held by other SQLite connections in the same process).
+
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+
+use crate::store::pool::{StorePool, StoreRevision};
 
 const MAX_CACHE_ENTRIES: usize = 64;
 /// Strictly shorter than `STALE_CREATED_REAP_INTERVAL_SECS` (60 s) so
 /// periodic reaping in `list_sessions_response` is never starved while steady
 /// high-frequency polling still hits the cache almost every time.
 const MAX_CACHE_ENTRY_AGE: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    len: u64,
-    modified: Option<SystemTime>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct WalStamp {
-    file: FileStamp,
-    /// First 32 bytes of `coven.sqlite3-wal`: magic, format, page size,
-    /// checkpoint sequence, salts, and header checksum.
-    header: Option<[u8; 32]>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ShmStamp {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    /// Both copies of SQLite's 48-byte `WalIndexHdr` (`0..48` and `48..96`)
-    /// must match for a consistent committed state; capturing the verified
-    /// 48-byte header catches every WAL commit (`iChange`, `mxFrame`, salts,
-    /// and checksums), including frame overwrites after a passive checkpoint.
-    header: [u8; 48],
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct StoreFileRevision {
-    db: FileStamp,
-    /// SQLite database header bytes `24..28` (`file_change_counter`), which
-    /// increment on every rollback-journal commit and every checkpoint.
-    db_change_counter: [u8; 4],
-    wal: Option<WalStamp>,
-    shm: Option<ShmStamp>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct EtagCacheKey {
@@ -68,7 +29,7 @@ pub(super) struct EtagCacheKey {
 }
 
 struct CachedEtag {
-    revision: StoreFileRevision,
+    revision: StoreRevision,
     etag: String,
     stored_at: Instant,
 }
@@ -108,38 +69,24 @@ pub(super) fn sessions_etag_cache_key(
     })
 }
 
-/// Captures an on-disk revision fingerprint of `coven.sqlite3`, `-wal`, and
-/// `-shm`. Returns `None` if the database does not exist yet, is a symlink,
-/// is mid-write (mismatched SHM header copies), or has an unrecovered WAL
-/// without a SHM index — forcing the caller to fall through to SQLite.
-pub(super) fn capture_store_revision(coven_home: &Path) -> Option<StoreFileRevision> {
+/// Captures SQLite's current revision through the pool's dedicated read-only
+/// observer connection. Returns `None` if no pool is attached, the store does
+/// not exist yet, the observer is busy, or SQLite reports contention/error —
+/// forcing the caller to fall through to a normal SQLite query.
+pub(super) fn capture_store_revision(
+    coven_home: &Path,
+    pool: Option<&StorePool>,
+) -> Option<StoreRevision> {
+    let pool = pool?;
     let db_path = crate::api::store_path(coven_home);
-    let (db_stamp, db_change_counter) = read_db_stamp(&db_path)?;
-    let wal_path = sidecar_path(&db_path, "-wal");
-    let shm_path = sidecar_path(&db_path, "-shm");
-
-    let wal = read_wal_stamp(&wal_path)?;
-    let shm = read_shm_stamp(&shm_path)?;
-
-    // A non-empty WAL without a valid SHM index means WAL recovery has not run
-    // yet; never serve a cached ETag against unrecovered WAL frames.
-    if wal.as_ref().is_some_and(|w| w.file.len > 0) && shm.is_none() {
-        return None;
-    }
-
-    Some(StoreFileRevision {
-        db: db_stamp,
-        db_change_counter,
-        wal,
-        shm,
-    })
+    pool.observe_store_revision(&db_path).ok().flatten()
 }
 
 /// Looks up a cached `ETag` matching `current_revision` and not older than
 /// `MAX_CACHE_ENTRY_AGE`.
 pub(super) fn lookup_cached_etag(
     key: &EtagCacheKey,
-    current_revision: &StoreFileRevision,
+    current_revision: &StoreRevision,
 ) -> Option<String> {
     let guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
     let entry = guard.get(key)?;
@@ -152,7 +99,7 @@ pub(super) fn lookup_cached_etag(
 
 /// Stores a newly computed `ETag` observed while `revision` remained stable
 /// across the read.
-pub(super) fn store_cached_etag(key: EtagCacheKey, revision: StoreFileRevision, etag: String) {
+pub(super) fn store_cached_etag(key: EtagCacheKey, revision: StoreRevision, etag: String) {
     let mut guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
     if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&key) {
         if let Some(oldest_key) = guard
@@ -171,110 +118,6 @@ pub(super) fn store_cached_etag(key: EtagCacheKey, revision: StoreFileRevision, 
             stored_at: Instant::now(),
         },
     );
-}
-
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut os = db_path.as_os_str().to_os_string();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-fn file_stamp_from_meta(meta: &std::fs::Metadata) -> Option<FileStamp> {
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(FileStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(FileStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
-
-fn read_db_stamp(db_path: &Path) -> Option<(FileStamp, [u8; 4])> {
-    let meta = std::fs::symlink_metadata(db_path).ok()?;
-    let stamp = file_stamp_from_meta(&meta)?;
-    if stamp.len < 100 {
-        return None;
-    }
-    let mut file = File::open(db_path).ok()?;
-    let mut counter = [0_u8; 4];
-    file.seek(SeekFrom::Start(24)).ok()?;
-    file.read_exact(&mut counter).ok()?;
-    Some((stamp, counter))
-}
-
-/// Returns `Some(None)` if the WAL does not exist, `Some(Some(stamp))` if it
-/// is readable and consistent, or `None` if it is a symlink/partial/unreadable.
-fn read_wal_stamp(wal_path: &Path) -> Option<Option<WalStamp>> {
-    let meta = match std::fs::symlink_metadata(wal_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-    };
-    let stamp = file_stamp_from_meta(&meta)?;
-    if stamp.len == 0 {
-        return Some(Some(WalStamp {
-            file: stamp,
-            header: None,
-        }));
-    }
-    if stamp.len < 32 {
-        return None;
-    }
-    let mut file = File::open(wal_path).ok()?;
-    let mut header = [0_u8; 32];
-    file.read_exact(&mut header).ok()?;
-    Some(Some(WalStamp {
-        file: stamp,
-        header: Some(header),
-    }))
-}
-
-/// Returns `Some(None)` if the SHM file does not exist, `Some(Some(stamp))` if
-/// both copies of SQLite's 48-byte `WalIndexHdr` match, or `None` if a write
-/// is mid-flight or the file is unreadable/unusual.
-fn read_shm_stamp(shm_path: &Path) -> Option<Option<ShmStamp>> {
-    let meta = match std::fs::symlink_metadata(shm_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Some(None),
-        Err(_) => return None,
-    };
-    if !meta.file_type().is_file() || meta.len() < 96 {
-        return None;
-    }
-    let mut file = File::open(shm_path).ok()?;
-    let mut buf = [0_u8; 96];
-    file.read_exact(&mut buf).ok()?;
-    if buf[..48] != buf[48..96] {
-        return None;
-    }
-    let mut header = [0_u8; 48];
-    header.copy_from_slice(&buf[..48]);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Some(Some(ShmStamp {
-            dev: meta.dev(),
-            ino: meta.ino(),
-            header,
-        }))
-    }
-    #[cfg(not(unix))]
-    {
-        Some(Some(ShmStamp { header }))
-    }
 }
 
 #[cfg(test)]
@@ -303,7 +146,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let db_path = crate::api::store_path(temp.path());
         let conn = crate::store::open_store(&db_path).expect("open store");
-        let rev_before = capture_store_revision(temp.path()).expect("initial revision");
+        let pool = StorePool::default();
+        let rev_before =
+            capture_store_revision(temp.path(), Some(&pool)).expect("initial revision");
 
         conn.execute(
             "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
@@ -320,10 +165,359 @@ mod tests {
         )
         .expect("insert session");
 
-        let rev_after = capture_store_revision(temp.path()).expect("post-write revision");
+        let rev_after =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-write revision");
         assert_ne!(
             rev_before, rev_after,
             "SQLite commit must invalidate the cached store revision immediately"
         );
+    }
+
+    #[test]
+    fn capture_store_revision_falls_back_without_pool_or_store() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pool = StorePool::default();
+        assert_eq!(capture_store_revision(temp.path(), None), None);
+        assert_eq!(capture_store_revision(temp.path(), Some(&pool)), None);
+        assert!(
+            !crate::api::store_path(temp.path()).exists(),
+            "revision capture must not create a missing store"
+        );
+    }
+
+    #[test]
+    fn etag_cache_preserves_hits_on_uncommitted_writes_and_invalidates_on_commit_or_clear() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = crate::api::store_path(temp.path());
+        let writer = crate::store::open_store(&db_path).expect("open store");
+        let pool = StorePool::default();
+        let key =
+            sessions_etag_cache_key(temp.path(), "GET", "/api/v1/sessions").expect("cache key");
+
+        let rev_initial =
+            capture_store_revision(temp.path(), Some(&pool)).expect("initial revision");
+        store_cached_etag(key.clone(), rev_initial, "\"etag-v1\"".to_owned());
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_initial).as_deref(),
+            Some("\"etag-v1\"")
+        );
+
+        writer
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES ('sess-pending', '/tmp', 'codex', 'pending', 'running', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .expect("begin uncommitted write");
+        let rev_uncommitted =
+            capture_store_revision(temp.path(), Some(&pool)).expect("uncommitted revision");
+        assert_eq!(rev_uncommitted, rev_initial);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_uncommitted).as_deref(),
+            Some("\"etag-v1\""),
+            "uncommitted write must keep cached ETag valid"
+        );
+
+        writer.execute_batch("ROLLBACK;").expect("rollback");
+        let rev_rolled_back =
+            capture_store_revision(temp.path(), Some(&pool)).expect("rolled-back revision");
+        assert_eq!(rev_rolled_back, rev_initial);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_rolled_back).as_deref(),
+            Some("\"etag-v1\""),
+            "rolled-back write must keep cached ETag valid"
+        );
+
+        writer
+            .execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "sess-committed",
+                    "/tmp",
+                    "codex",
+                    "committed",
+                    "running",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z",
+                ],
+            )
+            .expect("commit session");
+        let rev_committed =
+            capture_store_revision(temp.path(), Some(&pool)).expect("committed revision");
+        assert_ne!(rev_committed, rev_initial);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_committed),
+            None,
+            "committed write must invalidate cached ETag"
+        );
+
+        store_cached_etag(key.clone(), rev_committed, "\"etag-v2\"".to_owned());
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_committed).as_deref(),
+            Some("\"etag-v2\"")
+        );
+
+        pool.clear();
+        let rev_after_clear =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-clear revision");
+        assert_ne!(rev_after_clear, rev_committed);
+        assert_eq!(
+            lookup_cached_etag(&key, &rev_after_clear),
+            None,
+            "clearing the pool must invalidate cached ETags via a new observer generation"
+        );
+    }
+
+    #[test]
+    fn capture_store_revision_preserves_cross_process_wal_locks_and_detects_external_commits() {
+        const CHILD_STORE_ENV: &str = "COVEN_TEST_ETAG_CROSS_PROCESS_DB";
+        if let Some(db_path) = std::env::var_os(CHILD_STORE_ENV) {
+            let db_path = PathBuf::from(db_path);
+            let conn = crate::store::open_store(&db_path).expect("child open store");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+                .expect("child count sessions");
+            assert_eq!(count, 1, "child must see parent's committed WAL session");
+            conn.execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "external-commit",
+                    "/tmp",
+                    "codex",
+                    "external commit",
+                    "running",
+                    "2026-01-01T00:00:01Z",
+                    "2026-01-01T00:00:01Z",
+                ],
+            )
+            .expect("child insert session");
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = crate::api::store_path(temp.path());
+        let parent_conn = crate::store::open_store(&db_path).expect("parent open store");
+        parent_conn
+            .execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "parent-before-poll",
+                    "/tmp",
+                    "codex",
+                    "parent initial",
+                    "running",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z",
+                ],
+            )
+            .expect("parent insert initial session");
+
+        let pool = StorePool::default();
+        let rev_before =
+            capture_store_revision(temp.path(), Some(&pool)).expect("initial revision");
+        assert_eq!(
+            capture_store_revision(temp.path(), Some(&pool)),
+            Some(rev_before),
+            "repeated revision poll stays stable before external write"
+        );
+
+        let child = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                "--exact",
+                "daemon::etag_cache::tests::capture_store_revision_preserves_cross_process_wal_locks_and_detects_external_commits",
+                "--nocapture",
+            ])
+            .env(CHILD_STORE_ENV, &db_path)
+            .output()
+            .expect("spawn external sqlite writer");
+        assert!(
+            child.status.success(),
+            "external sqlite writer failed:\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+
+        #[cfg(unix)]
+        {
+            let mut wal = db_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            let mut shm = db_path.as_os_str().to_os_string();
+            shm.push("-shm");
+            assert!(
+                Path::new(&wal).exists() && Path::new(&shm).exists(),
+                "child exit must not unlink WAL/SHM while parent holds SQLite locks"
+            );
+        }
+
+        let rev_after_child =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-child revision");
+        assert_ne!(
+            rev_after_child, rev_before,
+            "external process commit must invalidate cached store revision"
+        );
+
+        let seen_by_parent: i64 = parent_conn
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .expect("parent read after child exit must not fail with SQLITE_IOERR");
+        assert_eq!(seen_by_parent, 2);
+
+        parent_conn
+            .execute(
+                "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    "parent-after-child",
+                    "/tmp",
+                    "codex",
+                    "parent follow-up",
+                    "running",
+                    "2026-01-01T00:00:02Z",
+                    "2026-01-01T00:00:02Z",
+                ],
+            )
+            .expect("parent follow-up write must succeed cleanly");
+
+        let rev_after_parent =
+            capture_store_revision(temp.path(), Some(&pool)).expect("post-parent revision");
+        assert_ne!(rev_after_parent, rev_after_child);
+
+        pool.clear();
+        drop(parent_conn);
+
+        let verify = crate::store::open_existing_store_read_only(&db_path)
+            .expect("reopen stopped store")
+            .expect("stopped store exists");
+        let integrity: String = verify
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let mut fk_stmt = verify
+            .prepare("PRAGMA foreign_key_check")
+            .expect("prepare foreign_key_check");
+        let fk_rows = fk_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("run foreign_key_check")
+            .count();
+        assert_eq!(
+            fk_rows, 0,
+            "stopped store must have zero foreign key errors"
+        );
+        let total: i64 = verify
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .expect("count stopped sessions");
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn concurrent_writers_and_polling_readers_remain_monotonic_and_intact() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let db_path = crate::api::store_path(temp.path());
+        drop(crate::store::open_store(&db_path).expect("initialize store"));
+
+        let pool = Arc::new(StorePool::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let writers = 4_usize;
+        let commits_per_writer = 40_usize;
+        let expected_total = (writers * commits_per_writer) as i64;
+
+        let mut writer_handles = Vec::with_capacity(writers);
+        for writer_idx in 0..writers {
+            let db_path = db_path.clone();
+            writer_handles.push(std::thread::spawn(move || {
+                let conn = crate::store::open_store(&db_path).expect("writer open store");
+                for seq in 0..commits_per_writer {
+                    let id = format!("concurrent-w{writer_idx}-s{seq}");
+                    conn.execute(
+                        "INSERT INTO sessions (id, project_root, harness, title, status, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        rusqlite::params![
+                            id,
+                            "/tmp",
+                            "codex",
+                            "concurrent write",
+                            "running",
+                            "2026-01-01T00:00:00Z",
+                            "2026-01-01T00:00:00Z",
+                        ],
+                    )
+                    .expect("concurrent writer commit");
+                }
+            }));
+        }
+
+        let mut reader_handles = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let home = temp.path().to_path_buf();
+            let db_path = db_path.clone();
+            let pool = Arc::clone(&pool);
+            let done = Arc::clone(&done);
+            reader_handles.push(std::thread::spawn(move || {
+                let mut last_count = 0_i64;
+                let mut last_rev: Option<StoreRevision> = None;
+                let mut polls = 0_usize;
+                while !done.load(Ordering::Acquire) || polls < 20 {
+                    let rev_before = capture_store_revision(&home, Some(&pool));
+                    let count: i64 = pool
+                        .with_read_connection(&db_path, |conn| {
+                            Ok(conn
+                                .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?)
+                        })
+                        .expect("pooled read during contention");
+                    assert!(
+                        count >= last_count,
+                        "concurrent reader went backwards: {count} < {last_count}"
+                    );
+                    if let (Some(prev), Some(curr)) = (last_rev, rev_before) {
+                        if curr.observer_generation() == prev.observer_generation() {
+                            assert!(
+                                curr.data_version() >= prev.data_version(),
+                                "data_version went backwards on same observer generation"
+                            );
+                        }
+                    }
+                    last_count = count;
+                    if rev_before.is_some() {
+                        last_rev = rev_before;
+                    }
+                    polls += 1;
+                }
+                assert!(polls >= 20);
+            }));
+        }
+
+        for handle in writer_handles {
+            handle.join().expect("writer thread");
+        }
+        done.store(true, Ordering::Release);
+        for handle in reader_handles {
+            handle.join().expect("reader thread");
+        }
+
+        pool.clear();
+        let verify = crate::store::open_existing_store_read_only(&db_path)
+            .expect("reopen stopped store")
+            .expect("stopped store exists");
+        let integrity: String = verify
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+        let mut fk_stmt = verify
+            .prepare("PRAGMA foreign_key_check")
+            .expect("prepare foreign_key_check");
+        let fk_rows = fk_stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("run foreign_key_check")
+            .count();
+        assert_eq!(fk_rows, 0);
+        let total: i64 = verify
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .expect("count sessions");
+        assert_eq!(total, expected_total);
     }
 }

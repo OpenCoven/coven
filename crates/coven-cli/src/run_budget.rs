@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::time::Instant;
 
+pub mod cache;
 pub mod input;
 pub mod state;
 
@@ -15,26 +16,24 @@ pub struct Adapter {
     pub flag: &'static str,
 }
 
-#[derive(Deserialize)]
-struct Capabilities {
-    engine_contract_version: u8,
-    run_budget_version: u8,
-    flag: String,
-    minimum: u32,
-    maximum: u32,
-    default: u32,
-    exhausted_outcome: String,
-    one_shot_exhausted_exit_code: i32,
-    stream_eof_exit_code: i32,
-}
-
 pub struct Negotiated {
     pub(crate) program: String,
 }
 
-/// Probe the executable actually selected by the managed engine resolver.
+/// Probe the executable actually selected by the managed engine resolver,
+/// reusing a zero-TTL stat-validated capability cache when enabled.
 /// No package-version inference, model request or prompt-text fallback.
 pub fn negotiate(harness: &str, limit: Option<u32>) -> Result<Negotiated> {
+    negotiate_with_options(harness, limit, false)
+}
+
+/// Probe the executable actually selected by the managed engine resolver,
+/// with an explicit `--no-cache` override for diagnostics.
+pub fn negotiate_with_options(
+    harness: &str,
+    limit: Option<u32>,
+    no_cache: bool,
+) -> Result<Negotiated> {
     if let Some(limit) = limit {
         ensure!(limit > 0, "Model-round budget must be positive and finite");
     }
@@ -51,8 +50,26 @@ pub fn negotiate(harness: &str, limit: Option<u32>) -> Result<Negotiated> {
         .path
         .canonicalize()
         .context("Resolved run-budget engine is unavailable")?;
-    let (status, bytes) = crate::engine::probe_stdout(
+    let coven_home = crate::coven_home_dir().ok();
+    let (_caps, _source) = cache::resolve_capabilities_with_cache(
+        coven_home.as_deref(),
         &program,
+        no_cache,
+        probe_capabilities_live,
+    )?;
+    Ok(Negotiated {
+        program: program
+            .to_str()
+            .context("Run-budget engine path is not UTF-8")?
+            .to_owned(),
+    })
+}
+
+fn probe_capabilities_live(
+    program: &std::path::Path,
+) -> Result<(cache::CachedCapabilities, Option<String>)> {
+    let (status, bytes) = crate::engine::probe_stdout(
+        program,
         &["--run-budget-capabilities"],
         Instant::now() + crate::engine::PROBE_TIMEOUT,
         16 * 1024,
@@ -62,26 +79,13 @@ pub fn negotiate(harness: &str, limit: Option<u32>) -> Result<Negotiated> {
         status.success(),
         "Engine run-budget v1 probe failed; update the engine"
     );
-    let caps: Capabilities = serde_json::from_slice(&bytes)
+    let caps: cache::CachedCapabilities = serde_json::from_slice(&bytes)
         .context("Engine run-budget v1 capability is invalid; update the engine")?;
     ensure!(
-        caps.engine_contract_version == 1
-            && caps.run_budget_version == 1
-            && caps.flag == "--max-turns"
-            && caps.minimum == 1
-            && caps.maximum == u32::MAX
-            && caps.default > 0
-            && caps.exhausted_outcome == "turn_budget_exhausted"
-            && caps.one_shot_exhausted_exit_code == 1
-            && caps.stream_eof_exit_code == 0,
+        caps.is_valid_v1(),
         "Engine does not provide the required run-budget v1 contract; update the engine"
     );
-    Ok(Negotiated {
-        program: program
-            .to_str()
-            .context("Run-budget engine path is not UTF-8")?
-            .to_owned(),
-    })
+    Ok((caps, None))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

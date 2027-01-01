@@ -1,6 +1,7 @@
 //! Real native gateway child adapter for controlled storage and lifecycle cuts.
 //! Checkpoint holds model admitted work without claiming a physical disk stall.
 use super::super::super::config::MobileWritePhase;
+use super::super::super::registry::{startup_recovery_phase, StartupRecoveryPhase};
 use super::*;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,9 @@ const FAIL_REGISTRY_ENV: &str = "COVEN_TEST_MOBILE_WORKER_FAIL_REGISTRY_COMMIT";
 const WAIT_ENV: &str = "COVEN_TEST_MOBILE_WORKER_OBSERVE_LOCK";
 const INITIAL_ENROLLMENT_ENV: &str = "COVEN_TEST_MOBILE_WORKER_PENDING_ENROLLMENT";
 const READY_ENV: &str = "COVEN_TEST_MOBILE_WORKER_READY";
+const RECOVERY_PHASE_ENV: &str = "COVEN_TEST_MOBILE_WORKER_RECOVERY_PHASE";
+const RECOVERY_PHASE_READY_ENV: &str = "COVEN_TEST_MOBILE_WORKER_RECOVERY_PHASE_READY";
+const RECOVERY_PHASE_RELEASE_ENV: &str = "COVEN_TEST_MOBILE_WORKER_RECOVERY_PHASE_RELEASE";
 const V2_DEVICE_ENV: &str = "COVEN_TEST_MOBILE_WORKER_PREPARE_V2_DEVICE";
 const V2_OUTCOME_ENV: &str = "COVEN_TEST_MOBILE_WORKER_PREPARE_V2_OUTCOME";
 
@@ -20,8 +24,31 @@ const V2_OUTCOME_ENV: &str = "COVEN_TEST_MOBILE_WORKER_PREPARE_V2_OUTCOME";
 struct FixtureExtras<'a> {
     prepared: Option<&'a Path>,
     cut: Option<EnrollmentCut<'a>>,
+    recovery_hold: Option<RecoveryPhaseHold<'a>>,
     v2_prepare: Option<(uuid::Uuid, &'a Path)>,
     shutdown: StartupShutdown<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecoveryPhaseHold<'a> {
+    pub phase: StartupRecoveryPhase,
+    pub phase_ready: &'a Path,
+    pub release_path: &'a Path,
+}
+
+fn recovery_phase_name(phase: StartupRecoveryPhase) -> &'static str {
+    match phase {
+        StartupRecoveryPhase::BeforeRecoveryAdmission => "before_recovery_admission",
+        StartupRecoveryPhase::AfterJournalRemoval => "after_journal_removal",
+    }
+}
+
+fn parse_recovery_phase(value: &str) -> StartupRecoveryPhase {
+    match value {
+        "before_recovery_admission" => StartupRecoveryPhase::BeforeRecoveryAdmission,
+        "after_journal_removal" => StartupRecoveryPhase::AfterJournalRemoval,
+        _ => panic!("unsupported native recovery phase: {value}"),
+    }
 }
 
 /// Native cut selection; skip_matching counts only checkpoints for this exact
@@ -140,6 +167,26 @@ pub(crate) fn start_enrollment_cut_fixture(
     )
 }
 
+pub(crate) fn start_fixture_with_recovery_phase(
+    home: &Path,
+    observed_file_lock: Option<&Path>,
+    ready: &Path,
+    recovery_hold: RecoveryPhaseHold<'_>,
+    observe: impl FnOnce(&Handle),
+) -> Result<Option<Handle>> {
+    start_fixture_with_enrollment(
+        home,
+        None,
+        observed_file_lock,
+        ready,
+        FixtureExtras {
+            recovery_hold: Some(recovery_hold),
+            ..FixtureExtras::default()
+        },
+        observe,
+    )
+}
+
 fn start_fixture_with_enrollment(
     home: &Path,
     held_written_target: Option<&Path>,
@@ -151,6 +198,7 @@ fn start_fixture_with_enrollment(
     let FixtureExtras {
         prepared,
         cut,
+        recovery_hold,
         v2_prepare,
         shutdown,
     } = extras;
@@ -204,7 +252,10 @@ fn start_fixture_with_enrollment(
     command
         .env_remove(HOLD_PHASE_ENV)
         .env_remove(HOLD_SKIP_ENV)
-        .env_remove(FAIL_REGISTRY_ENV);
+        .env_remove(FAIL_REGISTRY_ENV)
+        .env_remove(RECOVERY_PHASE_ENV)
+        .env_remove(RECOVERY_PHASE_READY_ENV)
+        .env_remove(RECOVERY_PHASE_RELEASE_ENV);
     if let Some(cut) = cut {
         ensure!(
             held_written_target == Some(cut.target),
@@ -216,6 +267,20 @@ fn start_fixture_with_enrollment(
         if cut.fail_registry_commit {
             command.env(FAIL_REGISTRY_ENV, "1");
         }
+    }
+    if let Some(hold) = recovery_hold {
+        ensure!(
+            !hold.phase_ready.exists(),
+            "recovery phase ready path must be fresh"
+        );
+        ensure!(
+            !hold.release_path.exists(),
+            "recovery phase release path must be fresh"
+        );
+        command
+            .env(RECOVERY_PHASE_ENV, recovery_phase_name(hold.phase))
+            .env(RECOVERY_PHASE_READY_ENV, hold.phase_ready)
+            .env(RECOVERY_PHASE_RELEASE_ENV, hold.release_path);
     }
     if let Some((device, outcome)) = v2_prepare {
         ensure!(!outcome.exists(), "v2 fixture outcome must be fresh");
@@ -287,6 +352,29 @@ fn worker_fixture() {
         });
         observer
     });
+    if let Ok(phase_value) = std::env::var(RECOVERY_PHASE_ENV) {
+        let phase = parse_recovery_phase(&phase_value);
+        let phase_ready = PathBuf::from(
+            std::env::var_os(RECOVERY_PHASE_READY_ENV).expect("recovery phase ready path"),
+        );
+        let release_path = PathBuf::from(
+            std::env::var_os(RECOVERY_PHASE_RELEASE_ENV).expect("recovery phase release path"),
+        );
+        let marker = format!("held-{}\n", recovery_phase_name(phase)).into_bytes();
+        let (held, entered) =
+            startup_recovery_phase::hold_at(&home.join("mobile/devices.json"), phase);
+        std::thread::spawn(move || {
+            if entered.recv().is_ok() {
+                publish_test_observation(&phase_ready, &marker)
+                    .expect("publish held recovery phase");
+                let ceiling = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !release_path.exists() && std::time::Instant::now() < ceiling {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            drop(held);
+        });
+    }
     prepare_pending_initial_enrollment_fixture();
     prepare_v2_fixture_action();
     match run_worker(PROTOCOL, &home) {

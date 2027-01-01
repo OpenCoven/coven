@@ -726,6 +726,8 @@ fn initialize_store_schema(conn: &Connection) -> Result<()> {
         .context("failed to initialize event_attributions schema")?;
     conn.execute_batch(crate::coven_calls::COVEN_CALLS_SCHEMA_SQL)
         .context("failed to initialize coven_calls schema")?;
+    conn.execute_batch(crate::native_agent_store::NATIVE_AGENT_CONVERSATIONS_SCHEMA_SQL)
+        .context("failed to initialize native_agent_conversations schema")?;
     conn.execute_batch(crate::main_session::MAIN_SESSIONS_SCHEMA_SQL)
         .context("failed to initialize main_sessions schema")?;
     conn.execute_batch(crate::dispatch::DISPATCH_RESERVATIONS_SCHEMA_SQL)

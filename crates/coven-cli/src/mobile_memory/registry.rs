@@ -11,7 +11,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::RwLock;
+#[cfg(test)]
+use std::sync::{LazyLock, Mutex};
 
 use crate::timestamp::UtcTime;
 use anyhow::{bail, Context, Result};
@@ -43,13 +45,12 @@ const MAX_ROTATION_TRANSITIONS: usize = 128;
 const MAX_GRANT_REISSUE_TRANSITIONS: usize = 128;
 const MAX_DEVICE_NAME_CHARS: usize = 80;
 const DEVICE_REGISTRY_LOCK_FILE: &str = ".devices.lock";
-static DEVICE_REGISTRY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 #[cfg(test)]
 static FAIL_DEVICE_REGISTRY_WRITE: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
 struct DeviceRegistryStoreLock {
-    _process: MutexGuard<'static, ()>,
+    _process: super::store_lock::ProcessLockGuard,
     file: fs::File,
 }
 
@@ -63,41 +64,57 @@ impl DeviceRegistryStoreLock {
         stopped: &AtomicBool,
         mut waiting: impl FnMut(),
     ) -> Result<Self> {
-        let check = || -> Result<()> {
-            super::store_lock::check()?;
+        use super::store_lock::{StoreLockKind, StoreLockWaitPhase};
+        let parent = path
+            .parent()
+            .context("mobile device registry path has no parent")?;
+        let lock_path = parent.join(DEVICE_REGISTRY_LOCK_FILE);
+        let process_mutex = super::store_lock::process_mutex_for(&lock_path);
+        let check = |phase: StoreLockWaitPhase| -> Result<()> {
+            super::store_lock::check_for(Some(StoreLockKind::DeviceRegistry), Some(phase))?;
             anyhow::ensure!(
                 !stopped.load(Ordering::Acquire),
                 "mobile device registry is stopping"
             );
             Ok(())
         };
-        let mut wait = || -> Result<()> {
+        let mut wait = |phase: StoreLockWaitPhase| -> Result<()> {
             waiting();
-            super::store_lock::wait_for_contention()
+            super::store_lock::wait_for_contention_in(
+                Some(StoreLockKind::DeviceRegistry),
+                Some(phase),
+            )
         };
         let process = loop {
-            check()?;
-            match DEVICE_REGISTRY_LOCK.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::WouldBlock) => wait()?,
-                Err(std::sync::TryLockError::Poisoned(_)) => {
-                    bail!("mobile device registry process lock poisoned")
-                }
+            check(StoreLockWaitPhase::ProcessMutex)?;
+            if let Some(guard) = process_mutex.try_lock()? {
+                break guard;
             }
+            #[cfg(test)]
+            {
+                super::store_lock::notify_process_wait();
+                super::store_lock::notify_wait_phase(
+                    StoreLockKind::DeviceRegistry,
+                    StoreLockWaitPhase::ProcessMutex,
+                );
+            }
+            wait(StoreLockWaitPhase::ProcessMutex)?;
         };
-        let parent = path
-            .parent()
-            .context("mobile device registry path has no parent")?;
-        let lock_path = parent.join(DEVICE_REGISTRY_LOCK_FILE);
         let file = crate::state_lock::open_lock_file(&lock_path)?;
         loop {
-            check()?;
+            check(StoreLockWaitPhase::FileLock)?;
             match file.try_lock_exclusive() {
                 Ok(()) => break,
                 Err(error) if crate::state_lock::is_lock_contended(&error) => {
                     #[cfg(test)]
-                    super::store_lock::notify(&lock_path);
-                    wait()?;
+                    {
+                        super::store_lock::notify(&lock_path);
+                        super::store_lock::notify_wait_phase(
+                            StoreLockKind::DeviceRegistry,
+                            StoreLockWaitPhase::FileLock,
+                        );
+                    }
+                    wait(StoreLockWaitPhase::FileLock)?;
                 }
                 Err(error) => {
                     return Err(error)
@@ -106,15 +123,110 @@ impl DeviceRegistryStoreLock {
             }
         }
         // Cancellation stops admission, never interrupts an acquired transaction.
-        check()?;
+        check(StoreLockWaitPhase::FileLock)?;
         #[cfg(test)]
         super::test_io::lock(path);
         let guard = Self {
             _process: process,
             file,
         };
+        #[cfg(test)]
+        startup_recovery_phase::checkpoint(path, StartupRecoveryPhase::BeforeRecoveryAdmission);
         enrollment::recover_existing(path).context(enrollment::InitialEnrollmentUncertain)?;
         Ok(guard)
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupRecoveryPhase {
+    BeforeRecoveryAdmission,
+    AfterJournalRemoval,
+}
+
+#[cfg(test)]
+pub(crate) mod startup_recovery_phase {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Arc, Condvar};
+
+    struct State {
+        phase: StartupRecoveryPhase,
+        ready: mpsc::SyncSender<()>,
+        released: Mutex<bool>,
+        wake: Condvar,
+    }
+
+    static HOLDS: LazyLock<Mutex<HashMap<PathBuf, Arc<State>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn normalize_key(path: &Path) -> PathBuf {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                return canonical_parent.join(file_name);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    pub(crate) struct HeldStartupRecoveryPhase {
+        key: PathBuf,
+        state: Arc<State>,
+    }
+
+    impl Drop for HeldStartupRecoveryPhase {
+        fn drop(&mut self) {
+            HOLDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.key);
+            *self
+                .state
+                .released
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.state.wake.notify_all();
+        }
+    }
+
+    pub(crate) fn hold_at(
+        registry_path: &Path,
+        phase: StartupRecoveryPhase,
+    ) -> (HeldStartupRecoveryPhase, mpsc::Receiver<()>) {
+        let key = normalize_key(registry_path);
+        let (ready, waiting) = mpsc::sync_channel(1);
+        let state = Arc::new(State {
+            phase,
+            ready,
+            released: Mutex::new(false),
+            wake: Condvar::new(),
+        });
+        assert!(
+            HOLDS
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Arc::clone(&state))
+                .is_none(),
+            "startup recovery phase hold already registered for this profile"
+        );
+        (HeldStartupRecoveryPhase { key, state }, waiting)
+    }
+
+    pub(super) fn checkpoint(registry_path: &Path, phase: StartupRecoveryPhase) {
+        let key = normalize_key(registry_path);
+        let state = HOLDS
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|state| state.phase == phase)
+            .cloned();
+        if let Some(state) = state {
+            let _ = state.ready.try_send(());
+            let mut released = state.released.lock().unwrap();
+            while !*released {
+                released = state.wake.wait(released).unwrap();
+            }
+        }
     }
 }
 
@@ -316,6 +428,8 @@ impl DeviceRegistry {
         let mobile_dir = ensure_private_mobile_dir(coven_home)?;
         let path = mobile_dir.join(DEVICES_FILE);
         let _store_lock = DeviceRegistryStoreLock::acquire(&path)?;
+        #[cfg(test)]
+        startup_recovery_phase::checkpoint(&path, StartupRecoveryPhase::AfterJournalRemoval);
         // Admit the dependent store before migration or recovery. Reconcile
         // under registry -> key locks before any authority can be published.
         let authorization_keys = AuthorizationKeyRegistry::load(coven_home)?;
@@ -1553,7 +1667,13 @@ mod tests {
         let path = super::ensure_private_mobile_dir(home.path())
             .unwrap()
             .join(super::DEVICES_FILE);
-        let held = super::DEVICE_REGISTRY_LOCK.lock().unwrap();
+        let lock_path = path
+            .parent()
+            .unwrap()
+            .join(super::DEVICE_REGISTRY_LOCK_FILE);
+        let held = super::super::store_lock::process_mutex_for(&lock_path)
+            .lock_blocking()
+            .unwrap();
         let stopped = std::sync::Arc::new(super::AtomicBool::new(false));
         let worker_stopped = std::sync::Arc::clone(&stopped);
         let (ready, waiting) = std::sync::mpsc::sync_channel(1);
@@ -1573,6 +1693,143 @@ mod tests {
         stopped.store(true, super::Ordering::Release);
         worker.join().unwrap();
         drop(held);
+    }
+
+    #[test]
+    fn device_registry_startup_distinguishes_process_mutex_from_file_lock_waits() {
+        use super::super::store_lock::{
+            during_startup, observe_wait_phases, process_mutex_for, ObservedWait, StoreLockKind,
+            StoreLockWaitPhase,
+        };
+        let home = tempfile::tempdir().unwrap();
+        let path = super::ensure_private_mobile_dir(home.path())
+            .unwrap()
+            .join(super::DEVICES_FILE);
+        let lock_path = path
+            .parent()
+            .unwrap()
+            .join(super::DEVICE_REGISTRY_LOCK_FILE);
+
+        // Process-mutex contention on this profile
+        let held_process = process_mutex_for(&lock_path).lock_blocking().unwrap();
+        let worker_path = path.clone();
+        let (phase_tx, phase_rx) = std::sync::mpsc::sync_channel(4);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let result =
+                during_startup(|| super::DeviceRegistryStoreLock::acquire(&worker_path)).map(drop);
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed = phase_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let error = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        drop(held_process);
+        worker.join().unwrap();
+        assert_eq!(
+            observed,
+            ObservedWait {
+                kind: StoreLockKind::DeviceRegistry,
+                phase: StoreLockWaitPhase::ProcessMutex,
+            }
+        );
+        assert!(
+            error.contains("store=device-registry") && error.contains("wait=process-mutex"),
+            "registry process-mutex wait phase lost: {error}"
+        );
+
+        // File-lock contention on this profile
+        let held_file = crate::state_lock::open_lock_file(&lock_path).unwrap();
+        held_file.lock_exclusive().unwrap();
+        let worker_path = path.clone();
+        let (phase_tx, phase_rx) = std::sync::mpsc::sync_channel(4);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let _observer = observe_wait_phases(phase_tx);
+            let result =
+                during_startup(|| super::DeviceRegistryStoreLock::acquire(&worker_path)).map(drop);
+            let _ = done_tx.send(result.map_err(|error| format!("{error:#}")));
+        });
+        let observed = phase_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let error = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap_err();
+        FileExt::unlock(&held_file).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            observed,
+            ObservedWait {
+                kind: StoreLockKind::DeviceRegistry,
+                phase: StoreLockWaitPhase::FileLock,
+            }
+        );
+        assert!(
+            error.contains("store=device-registry") && error.contains("wait=file-lock"),
+            "registry file-lock wait phase lost: {error}"
+        );
+    }
+
+    #[test]
+    fn device_registry_startup_is_isolated_across_distinct_profiles() {
+        let profile_a = tempfile::tempdir().unwrap();
+        let profile_b = tempfile::tempdir().unwrap();
+        let lock_a = super::ensure_private_mobile_dir(profile_a.path())
+            .unwrap()
+            .join(super::DEVICE_REGISTRY_LOCK_FILE);
+        let _held_a = super::super::store_lock::process_mutex_for(&lock_a)
+            .lock_blocking()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let registry_b = super::super::store_lock::during_startup(|| {
+            super::DeviceRegistry::load(profile_b.path())
+        })
+        .expect("profile B startup must not block on profile A registry mutex");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "profile B waited unexpectedly on profile A: {:?}",
+            started.elapsed()
+        );
+        drop(registry_b);
+    }
+
+    #[test]
+    fn startup_recovery_phase_barriers_pause_before_and_after_recovery_deterministically() {
+        for phase in [
+            StartupRecoveryPhase::BeforeRecoveryAdmission,
+            StartupRecoveryPhase::AfterJournalRemoval,
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let registry_path = super::ensure_private_mobile_dir(home.path())
+                .unwrap()
+                .join(super::DEVICES_FILE);
+            let (hold, entered) = startup_recovery_phase::hold_at(&registry_path, phase);
+            let worker_home = home.path().to_owned();
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let result = super::DeviceRegistry::load(&worker_home).map(drop);
+                let _ = done_tx.send(result);
+            });
+            entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("startup recovery phase barrier was not reached");
+            assert!(
+                done_rx.try_recv().is_err(),
+                "DeviceRegistry::load bypassed {phase:?} barrier"
+            );
+            drop(hold);
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .expect("DeviceRegistry::load failed after phase release");
+            worker.join().unwrap();
+        }
     }
 
     use super::super::assurance::AssuranceClass;
