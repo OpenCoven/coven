@@ -290,6 +290,20 @@ pub fn settle_session(
     settle_session_with(coven_home, conn, session_id, artifact, ledger::refresh_copy)
 }
 
+#[cfg(test)]
+pub(crate) fn settle_session_with_refresh_hook(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    artifact: Option<&str>,
+    mut before_publish: impl FnMut(),
+) -> Result<bool> {
+    settle_session_with(coven_home, conn, session_id, artifact, |path, conn| {
+        before_publish();
+        ledger::refresh_copy(path, conn)
+    })
+}
+
 fn settle_session_with(
     coven_home: &Path,
     conn: &rusqlite::Connection,
