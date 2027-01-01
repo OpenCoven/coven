@@ -3098,6 +3098,29 @@ fn owner_publication_row_limit_rolls_back_a_new_restore_receipt() -> Result<()> 
         )?;
         anyhow::ensure!(replay == original);
         write_evidence(fixture, "publication-row-limit", &state(fixture)?)?;
+        drop(conn);
+        fixture.stop_daemon()?;
+        let expanded = fixture.store()?.execute(
+            "UPDATE coven_restore_publication_capacity
+             SET per_window_limit=65 WHERE singleton=1 AND per_window_limit=64",
+            [],
+        )?;
+        anyhow::ensure!(expanded == 1, "operator expansion did not change the local limit");
+        fixture.start_daemon()?;
+        let retry = request_restore(fixture, &id)?;
+        anyhow::ensure!(retry.status == 200 && fs::read(&pending)? == original,
+            "restoration did not recover after capacity expansion: {retry:?}");
+        let conn = fixture.store()?;
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM coven_restore_publications WHERE proposal_id=?1),
+                    (SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1
+                     AND event_type='validation_verdict' AND decision='proposal-restore')",
+            [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        anyhow::ensure!(counts == (65, 1) && damaged.exists()
+            && fs::read_to_string(fixture.workspace.join(FORMAT_PATH))? == FORMAT_BEFORE,
+            "capacity retry changed authority evidence: {counts:?}");
+        write_evidence(fixture, "publication-row-expanded", &state(fixture)?)?;
         Ok(())
     })
 }
