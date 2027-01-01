@@ -2370,6 +2370,53 @@ fn interrupted_restore_of_an_untrusted_window_closes_once_after_its_target_diver
 }
 
 #[test]
+fn stage_free_restore_intent_holds_while_its_exact_pending_name_is_a_directory() -> Result<()> {
+    run_lifecycle_journey("restore-prepared-exact-name-directory", |fixture, capability| {
+        let (id, pending, _, _) = restore_fixture(fixture, capability, true)?;
+        fixture.start_daemon()?;
+        arm_final_commit_pause(fixture, capability)?;
+        let home = fixture.coven_home.clone();
+        let path = format!("/api/v1/threads/proposals/{id}/restore");
+        let restore = thread::spawn(move || {
+            daemon_http_request(
+                &home,
+                "POST",
+                &path,
+                Some(&json!({"rationale":"Review the verified original"})),
+            )
+        });
+        if let Err(error) = wait_for_final_commit_pause(fixture) {
+            release_final_commit_pause(fixture, capability)?;
+            anyhow::bail!("{error}: restore returned {:?}", restore.join());
+        }
+        fixture.crash_daemon()?;
+        anyhow::ensure!(restore.join().unwrap().is_err());
+        let clock = fixture
+            .coven_home
+            .join("test-fixtures/threads-deterministic-clock");
+        fs::remove_file(clock.join("pause-final-commit"))?;
+        fs::remove_file(clock.join("pause-final-commit.reached"))?;
+        fixture.start_daemon()?;
+        fs::create_dir(&pending)?;
+        tick_scheduler(fixture, capability)?;
+        let state: String = fixture.store()?.query_row(
+            "SELECT state FROM coven_restore_publications WHERE proposal_id=?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(state == "prepared", "an occupied exact pending name retired its intent: {state}");
+        let terminal_count: i64 = fixture.store()?.query_row(
+            "SELECT COUNT(*) FROM ward_audit WHERE proposal_id=?1 AND event_type IN
+             ('proposal_approved','proposal_rejected','proposal_vetoed',?2)",
+            [id.as_str(), coven_threads_core::AuditEventType::ProposalOutcomeUnresolved.tag()],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(terminal_count == 0, "the occupied pending name allowed a terminal");
+        Ok(())
+    })
+}
+
+#[test]
 fn owner_restore_after_deadline_requires_explicit_supersession() -> Result<()> {
     overdue_case("restore-overdue-mixed", false)?;
     overdue_case("restore-overdue-untrusted", true)
