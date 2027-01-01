@@ -718,15 +718,15 @@ mod tests {
                         "missing code {} in {log}",
                         failure.code()
                     );
-                    for private in [
+                    for forbidden in [
                         marker,
                         "private-coven-home",
                         &attempt.socket,
                         &attempt.started_at,
                     ] {
                         assert!(
-                            !log.contains(private),
-                            "private detail `{private}` leaked into recovery log: {log}"
+                            !log.contains(forbidden),
+                            "private detail leaked into recovery log"
                         );
                     }
                     let expected_records = Failure::ALL.map(|entry| entry.record(&attempt));

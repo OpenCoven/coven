@@ -438,12 +438,15 @@ fn doctor_json_reports_missing_healthy_busy_unreadable_corrupt_and_permission_de
         corrupt_digest
     );
     let corrupt_text = corrupt_json.to_string();
-    for secret in [
+    for marker in [
         "private-corrupt-home",
         "private-corrupt-row-sentinel",
         "synthetic_private_rows",
     ] {
-        assert!(!corrupt_text.contains(secret), "leaked `{secret}`");
+        assert!(
+            !corrupt_text.contains(marker),
+            "doctor JSON leaked a private store marker"
+        );
     }
 
     // 5. Busy/locked store control: warns with SQLite error 5 (never false

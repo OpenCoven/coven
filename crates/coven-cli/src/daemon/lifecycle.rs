@@ -1707,7 +1707,7 @@ pub(super) struct SystemDaemonStartController {
     pub(super) child: Mutex<Option<std::process::Child>>,
 }
 
-#[cfg(any(unix, windows, test))]
+#[cfg(unix)]
 pub(super) const STARTUP_HEALTH_TIMEOUT_GUIDANCE: &str =
     "timed out waiting for Coven daemon startup health; check `coven daemon status` before attempting another start";
 

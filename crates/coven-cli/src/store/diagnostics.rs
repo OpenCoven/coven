@@ -402,34 +402,41 @@ fn sqlite_immutable_uri(path: &Path) -> Option<String> {
 /// declares WAL format version `[2, 2]`.
 fn sqlite_connection_header_is_wal(conn: &Connection) -> bool {
     use rusqlite::ffi;
+    use std::ptr::NonNull;
 
-    let mut file_ptr: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    let mut file_slot: Option<NonNull<ffi::sqlite3_file>> = None;
     // SAFETY: `conn.handle()` is a valid live `sqlite3*`, `"main"` is a static
-    // NUL-terminated schema name, and `SQLITE_FCNTL_FILE_POINTER` writes a
-    // `*mut sqlite3_file` into `file_ptr`.
+    // NUL-terminated schema name, and `Option<NonNull<sqlite3_file>>` has the
+    // exact same ABI as `*mut sqlite3_file` for `SQLITE_FCNTL_FILE_POINTER`.
     let rc = unsafe {
         ffi::sqlite3_file_control(
             conn.handle(),
             c"main".as_ptr(),
             ffi::SQLITE_FCNTL_FILE_POINTER,
-            (&mut file_ptr as *mut *mut ffi::sqlite3_file).cast(),
+            (&raw mut file_slot).cast(),
         )
     };
-    if rc != ffi::SQLITE_OK || file_ptr.is_null() {
+    if rc != ffi::SQLITE_OK {
         return false;
     }
-    // SAFETY: `file_ptr` is owned by the live `conn` for the duration of this
-    // call; check `pMethods` and `xRead` for null before invoking `xRead`.
-    let methods = unsafe { (*file_ptr).pMethods };
-    if methods.is_null() {
+    let Some(file_ptr) = file_slot else {
         return false;
-    }
-    let Some(x_read) = (unsafe { (*methods).xRead }) else {
+    };
+    // SAFETY: `file_ptr` is non-null and owned by the live `conn` for the
+    // duration of this call.
+    let methods = unsafe { file_ptr.as_ref().pMethods };
+    let Some(methods_ptr) = NonNull::new(methods.cast_mut()) else {
+        return false;
+    };
+    // SAFETY: `methods_ptr` is non-null and points to SQLite's static VFS
+    // `sqlite3_io_methods` table for this open file.
+    let Some(x_read) = (unsafe { methods_ptr.as_ref().xRead }) else {
         return false;
     };
     let mut header = [0_u8; 20];
-    // SAFETY: `header` is 20 writable bytes and `file_ptr` is valid.
-    let read_rc = unsafe { x_read(file_ptr, header.as_mut_ptr().cast(), 20, 0) };
+    // SAFETY: `header` is 20 writable bytes and `file_ptr` is a live SQLite
+    // file handle owned by `conn`.
+    let read_rc = unsafe { x_read(file_ptr.as_ptr(), header.as_mut_ptr().cast(), 20, 0) };
     read_rc == ffi::SQLITE_OK && header[18..20] == [2, 2]
 }
 
