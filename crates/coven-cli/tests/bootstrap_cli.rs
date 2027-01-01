@@ -247,3 +247,173 @@ fn bootstrap_json_reports_legacy_v013_and_v020_migration_required_without_mutati
     assert_eq!(fs::read_dir(&v020_home).expect("v020 entries").count(), 1);
     assert_eq!(sha256_file(&v020_db), v020_before);
 }
+
+#[test]
+fn bootstrap_json_and_human_report_familiars_without_creating_sqlite() {
+    let temp = TempDir::new().expect("tempdir");
+    let coven_home = temp.path().join("familiars-only-home");
+    fs::create_dir_all(&coven_home).expect("create coven_home");
+    let workspace = temp.path().join("finch-workspace");
+    fs::write(
+        coven_home.join("familiars.toml"),
+        format!(
+            "[[familiar]]\nid = \"finch\"\nname = \"Finch\"\nworkspace = {}\n",
+            serde_json::to_string(&workspace.display().to_string()).expect("encode workspace")
+        ),
+    )
+    .expect("write familiars.toml");
+
+    let report = parse_json(&run_bootstrap(
+        &temp,
+        &coven_home,
+        &["bootstrap", "--json"],
+        &[],
+    ));
+    let familiars = report["familiars"].as_array().expect("familiars array");
+    assert_eq!(familiars.len(), 1);
+    assert_eq!(familiars[0]["id"], "finch");
+    assert_eq!(familiars[0]["name"], "Finch");
+    assert_eq!(familiars[0]["workspace"], workspace.display().to_string());
+    assert_eq!(fs::read_dir(&coven_home).expect("home entries").count(), 1);
+
+    let human = run_bootstrap(&temp, &coven_home, &["bootstrap"], &[]);
+    assert!(
+        human.status.success(),
+        "human bootstrap failed: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(stdout.contains("Coven bootstrap"));
+    assert!(stdout.contains("Audit schema: absent"));
+    assert!(stdout.contains("Familiars:    1"));
+    assert_eq!(fs::read_dir(&coven_home).expect("home entries").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn bootstrap_probes_engine_at_most_once_and_reuses_warm_stat_cache() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let temp = TempDir::new().expect("tempdir");
+    let coven_home = temp.path().join("engine-probe-home");
+    let engine_path = temp.path().join("fake-coven-code");
+    let probe_log = temp.path().join("probe.log");
+
+    let write_fake_engine = |dest: &Path, version: &str| {
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nif [ \"$1\" = \"--version\" ]; then\n  printf 'coven-code {}\\n'\n  exit 0\nfi\nexit 1\n",
+            probe_log.display(),
+            version
+        );
+        fs::write(dest, script).expect("write fake engine");
+        fs::set_permissions(dest, fs::Permissions::from_mode(0o755)).expect("chmod fake engine");
+    };
+
+    write_fake_engine(&engine_path, "0.9.4");
+
+    // 1. Cold bootstrap probes `--version` exactly once and creates no cache or home dir.
+    let cold = parse_json(&run_bootstrap(
+        &temp,
+        &coven_home,
+        &["bootstrap", "--json"],
+        &[("COVEN_ENGINE_BIN", engine_path.as_os_str().to_owned())],
+    ));
+    assert_eq!(cold["engine"]["installed"], true);
+    assert_eq!(cold["engine"]["version"], "0.9.4");
+    assert_eq!(cold["engine"]["source"], "COVEN_ENGINE_BIN override");
+    assert_eq!(cold["engine"]["path"], engine_path.display().to_string());
+    assert_eq!(
+        fs::read_to_string(&probe_log).expect("probe log"),
+        "--version\n"
+    );
+    assert!(
+        !coven_home.exists(),
+        "cold bootstrap must remain strictly read-only"
+    );
+
+    // 2. Seed a warm stat-validated cache entry carrying `engine_version`.
+    let canonical = engine_path.canonicalize().expect("canonicalize engine");
+    let meta = fs::symlink_metadata(&canonical).expect("stat engine");
+    let cache_dir = coven_home.join("cache");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    let cache_payload = serde_json::json!({
+        "schema": "coven.engine.capabilities_cache",
+        "version": 1,
+        "identity": {
+            "platform": "unix",
+            "canonical_path": canonical.to_str().expect("utf8 path"),
+            "dev": meta.dev(),
+            "ino": meta.ino(),
+            "ctime": meta.ctime(),
+            "ctime_nsec": meta.ctime_nsec(),
+            "mtime": meta.mtime(),
+            "mtime_nsec": meta.mtime_nsec(),
+            "size": meta.size(),
+        },
+        "capabilities": {
+            "engine_contract_version": 1,
+            "run_budget_version": 1,
+            "flag": "--max-turns",
+            "minimum": 1,
+            "maximum": u32::MAX,
+            "default": 10,
+            "exhausted_outcome": "turn_budget_exhausted",
+            "one_shot_exhausted_exit_code": 1,
+            "stream_eof_exit_code": 0,
+        },
+        "engine_version": "0.9.4",
+    });
+    fs::write(
+        cache_dir.join("engine-capabilities-v1.json"),
+        serde_json::to_vec_pretty(&cache_payload).expect("encode cache"),
+    )
+    .expect("write cache");
+
+    // 3. Warm bootstrap reuses the stat-validated cache with zero engine spawns.
+    fs::remove_file(&probe_log).expect("clear probe log");
+    let warm = parse_json(&run_bootstrap(
+        &temp,
+        &coven_home,
+        &["bootstrap", "--json"],
+        &[("COVEN_ENGINE_BIN", engine_path.as_os_str().to_owned())],
+    ));
+    assert_eq!(warm["engine"]["version"], "0.9.4");
+    assert!(
+        !probe_log.exists(),
+        "warm bootstrap must not spawn engine when stat cache matches"
+    );
+
+    // 4. `COVEN_NO_CAPABILITY_CACHE=1` bypasses the warm cache and probes once.
+    let opted_out = parse_json(&run_bootstrap(
+        &temp,
+        &coven_home,
+        &["bootstrap", "--json"],
+        &[
+            ("COVEN_ENGINE_BIN", engine_path.as_os_str().to_owned()),
+            ("COVEN_NO_CAPABILITY_CACHE", OsString::from("1")),
+        ],
+    ));
+    assert_eq!(opted_out["engine"]["version"], "0.9.4");
+    assert_eq!(
+        fs::read_to_string(&probe_log).expect("probe log"),
+        "--version\n"
+    );
+
+    // 5. Replacing the engine binary invalidates the cache and probes the new binary once.
+    fs::remove_file(&probe_log).expect("clear probe log");
+    let replacement = temp.path().join("fake-coven-code-next");
+    write_fake_engine(&replacement, "0.9.5");
+    fs::rename(&replacement, &engine_path).expect("swap fake engine");
+
+    let after_swap = parse_json(&run_bootstrap(
+        &temp,
+        &coven_home,
+        &["bootstrap", "--json"],
+        &[("COVEN_ENGINE_BIN", engine_path.as_os_str().to_owned())],
+    ));
+    assert_eq!(after_swap["engine"]["version"], "0.9.5");
+    assert_eq!(
+        fs::read_to_string(&probe_log).expect("probe log"),
+        "--version\n"
+    );
+}
