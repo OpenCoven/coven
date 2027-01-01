@@ -130,8 +130,103 @@ impl DeviceRegistryStoreLock {
             _process: process,
             file,
         };
+        #[cfg(test)]
+        startup_recovery_phase::checkpoint(path, StartupRecoveryPhase::BeforeRecoveryAdmission);
         enrollment::recover_existing(path).context(enrollment::InitialEnrollmentUncertain)?;
         Ok(guard)
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupRecoveryPhase {
+    BeforeRecoveryAdmission,
+    AfterJournalRemoval,
+}
+
+#[cfg(test)]
+pub(crate) mod startup_recovery_phase {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{mpsc, Arc, Condvar};
+
+    struct State {
+        phase: StartupRecoveryPhase,
+        ready: mpsc::SyncSender<()>,
+        released: Mutex<bool>,
+        wake: Condvar,
+    }
+
+    static HOLDS: LazyLock<Mutex<HashMap<PathBuf, Arc<State>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn normalize_key(path: &Path) -> PathBuf {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                return canonical_parent.join(file_name);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    pub(crate) struct HeldStartupRecoveryPhase {
+        key: PathBuf,
+        state: Arc<State>,
+    }
+
+    impl Drop for HeldStartupRecoveryPhase {
+        fn drop(&mut self) {
+            HOLDS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.key);
+            *self
+                .state
+                .released
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.state.wake.notify_all();
+        }
+    }
+
+    pub(crate) fn hold_at(
+        registry_path: &Path,
+        phase: StartupRecoveryPhase,
+    ) -> (HeldStartupRecoveryPhase, mpsc::Receiver<()>) {
+        let key = normalize_key(registry_path);
+        let (ready, waiting) = mpsc::sync_channel(1);
+        let state = Arc::new(State {
+            phase,
+            ready,
+            released: Mutex::new(false),
+            wake: Condvar::new(),
+        });
+        assert!(
+            HOLDS
+                .lock()
+                .unwrap()
+                .insert(key.clone(), Arc::clone(&state))
+                .is_none(),
+            "startup recovery phase hold already registered for this profile"
+        );
+        (HeldStartupRecoveryPhase { key, state }, waiting)
+    }
+
+    pub(super) fn checkpoint(registry_path: &Path, phase: StartupRecoveryPhase) {
+        let key = normalize_key(registry_path);
+        let state = HOLDS
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|state| state.phase == phase)
+            .cloned();
+        if let Some(state) = state {
+            let _ = state.ready.try_send(());
+            let mut released = state.released.lock().unwrap();
+            while !*released {
+                released = state.wake.wait(released).unwrap();
+            }
+        }
     }
 }
 
@@ -333,6 +428,8 @@ impl DeviceRegistry {
         let mobile_dir = ensure_private_mobile_dir(coven_home)?;
         let path = mobile_dir.join(DEVICES_FILE);
         let _store_lock = DeviceRegistryStoreLock::acquire(&path)?;
+        #[cfg(test)]
+        startup_recovery_phase::checkpoint(&path, StartupRecoveryPhase::AfterJournalRemoval);
         // Admit the dependent store before migration or recovery. Reconcile
         // under registry -> key locks before any authority can be published.
         let authorization_keys = AuthorizationKeyRegistry::load(coven_home)?;
@@ -1700,6 +1797,39 @@ mod tests {
             started.elapsed()
         );
         drop(registry_b);
+    }
+
+    #[test]
+    fn startup_recovery_phase_barriers_pause_before_and_after_recovery_deterministically() {
+        for phase in [
+            StartupRecoveryPhase::BeforeRecoveryAdmission,
+            StartupRecoveryPhase::AfterJournalRemoval,
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let registry_path = super::ensure_private_mobile_dir(home.path())
+                .unwrap()
+                .join(super::DEVICES_FILE);
+            let (hold, entered) = startup_recovery_phase::hold_at(&registry_path, phase);
+            let worker_home = home.path().to_owned();
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            let worker = std::thread::spawn(move || {
+                let result = super::DeviceRegistry::load(&worker_home).map(drop);
+                let _ = done_tx.send(result);
+            });
+            entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("startup recovery phase barrier was not reached");
+            assert!(
+                done_rx.try_recv().is_err(),
+                "DeviceRegistry::load bypassed {phase:?} barrier"
+            );
+            drop(hold);
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .expect("DeviceRegistry::load failed after phase release");
+            worker.join().unwrap();
+        }
     }
 
     use super::super::assurance::AssuranceClass;
