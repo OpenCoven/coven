@@ -17,6 +17,8 @@ pub(crate) struct RegistrationWriter {
     turns: WriteTurns,
     #[cfg(unix)]
     inputs: parking_lot::Mutex<Vec<InputConnection>>,
+    #[cfg(unix)]
+    input_open: FairMutex<()>,
 }
 
 /// One per live runtime. Registrations, direct input leases, Stop status and
@@ -73,6 +75,14 @@ pub(crate) struct InputConnection {
 
 impl InputConnection {
     pub(crate) fn open(path: &Path, writer: Option<&RegistrationWriter>) -> Result<Self> {
+        Self::open_with(path, writer, super::open_store)
+    }
+
+    fn open_with(
+        path: &Path,
+        writer: Option<&RegistrationWriter>,
+        open_store: impl FnOnce(&Path) -> Result<Connection>,
+    ) -> Result<Self> {
         #[cfg(unix)]
         if let Some(input) = writer.and_then(|w| w.inputs.lock().pop()) {
             if input.path == path && input.reusable()? {
@@ -81,7 +91,14 @@ impl InputConnection {
         }
         #[cfg(not(unix))]
         let _ = writer;
-        let conn = super::open_store(path)?;
+        // Concurrent cold connections compete while SQLite loads the schema.
+        // Only input pool misses take this turn. A stalled opener must not
+        // prevent another request from opening its own connection.
+        // Allow for one open alongside readers (~10 ms in #2205) plus two
+        // uncontended opens (~2 ms each) before a fourth opens independently.
+        #[cfg(unix)]
+        let _opening = writer.and_then(|w| w.input_open.try_lock_for(Duration::from_millis(16)));
+        let conn = open_store(path)?;
         Ok(Self {
             #[cfg(unix)]
             path: path.to_owned(),
@@ -146,10 +163,8 @@ fn validate_connection(path: &Path, conn: &Connection, purpose: &str) -> Result<
 impl RegistrationWriter {
     pub(crate) fn with_turns(turns: WriteTurns) -> Self {
         Self {
-            connection: Default::default(),
-            #[cfg(unix)]
-            inputs: Default::default(),
             turns,
+            ..Self::default()
         }
     }
 
@@ -229,6 +244,61 @@ fn retry_delay(attempt: i32, remaining: Duration) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn input_open_turn_only_covers_cold_setup_in_one_runtime() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("store.sqlite3");
+        let writer = RegistrationWriter::with_turns(WriteTurns::default());
+        let independent = RegistrationWriter::default();
+        let verify = |path: &Path| -> Result<Connection> {
+            assert!(writer.input_open.try_lock().is_none());
+            assert!(independent.input_open.try_lock().is_some());
+            assert!(writer.inputs.try_lock().is_some());
+            assert!(writer.connection.try_lock().is_some());
+            assert!(writer.turns.try_enter(Duration::ZERO).is_some());
+            super::super::open_store(path)
+        };
+        let input = InputConnection::open_with(&path, Some(&writer), verify)?;
+        assert!(writer.input_open.try_lock().is_some());
+        input.recycle(&writer);
+        let _reused = InputConnection::open_with(&path, Some(&writer), |_| {
+            panic!("an idle input handle should bypass cold setup")
+        })?;
+        let failed = InputConnection::open_with(&path, Some(&writer), |_| {
+            anyhow::bail!("failed input open")
+        });
+        assert!(failed.is_err());
+        assert!(writer.input_open.try_lock().is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_input_opener_allows_a_fresh_connection() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("store.sqlite3");
+        let writer = RegistrationWriter::default();
+        let first = InputConnection::open(&path, Some(&writer))?;
+        first.conn.execute_batch("CREATE TEMP TABLE marker(n)")?;
+        std::thread::scope(|scope| -> Result<()> {
+            let held = writer.input_open.lock();
+            let (send, recv) = std::sync::mpsc::channel();
+            let writer = &writer;
+            scope.spawn(move || {
+                let result = InputConnection::open(&path, Some(writer));
+                let _ = send.send(result);
+            });
+            // Only a hang guard. The opener must finish while the turn is held.
+            let result = recv.recv_timeout(Duration::from_secs(30));
+            drop(held);
+            let other = result??;
+            assert!(!other.conn.table_exists(Some("temp"), "marker")?);
+            assert!(other.conn.is_autocommit());
+            Ok(())
+        })
+    }
 
     #[cfg(unix)]
     #[test]
