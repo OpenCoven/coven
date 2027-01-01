@@ -274,17 +274,34 @@ pub fn emit_terminal(
 /// Nothing changes while the session is live, orphaned or not in the store,
 /// when it has no call, or when its call is already closed. Every path that
 /// ends a session can therefore call this without checking first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreSettlement {
+    presence: ledger::SessionCallPresence,
+    session_is_terminal: bool,
+    closed_by_caller: bool,
+}
+
 pub fn settle_session(
     coven_home: &Path,
     conn: &rusqlite::Connection,
     session_id: &str,
     artifact: Option<&str>,
 ) -> Result<bool> {
-    let changed = settle_in_store(coven_home, conn, session_id, artifact)?;
-    if changed {
-        ledger::warn_stale_copy(ledger::refresh_copy(coven_home, conn));
+    settle_session_with(coven_home, conn, session_id, artifact, ledger::refresh_copy)
+}
+
+fn settle_session_with(
+    coven_home: &Path,
+    conn: &rusqlite::Connection,
+    session_id: &str,
+    artifact: Option<&str>,
+    mut refresh: impl FnMut(&Path, &rusqlite::Connection) -> Result<()>,
+) -> Result<bool> {
+    let outcome = settle_in_store(coven_home, conn, session_id, artifact)?;
+    if outcome.closed_by_caller {
+        ledger::warn_stale_copy(refresh(coven_home, conn));
     }
-    Ok(changed)
+    Ok(outcome.closed_by_caller)
 }
 
 // Import already holds the copy lock. Reuse the same terminal status and
@@ -294,17 +311,30 @@ fn settle_in_store(
     conn: &rusqlite::Connection,
     session_id: &str,
     artifact: Option<&str>,
-) -> Result<bool> {
+) -> Result<StoreSettlement> {
     // The daemon asks this for every session that exits, and most have no
     // call: that costs one indexed lookup however many calls are stored.
-    if ledger::session_call_presence(conn, session_id)? != ledger::SessionCallPresence::Open {
-        return Ok(false);
+    let presence = ledger::session_call_presence(conn, session_id)?;
+    if presence != ledger::SessionCallPresence::Open {
+        return Ok(StoreSettlement {
+            presence,
+            session_is_terminal: false,
+            closed_by_caller: false,
+        });
     }
     let Some(session) = crate::store::get_session(conn, session_id)? else {
-        return Ok(false);
+        return Ok(StoreSettlement {
+            presence,
+            session_is_terminal: false,
+            closed_by_caller: false,
+        });
     };
     let Some(status) = CovenCallStatus::of_ended_session(&session.status) else {
-        return Ok(false);
+        return Ok(StoreSettlement {
+            presence,
+            session_is_terminal: false,
+            closed_by_caller: false,
+        });
     };
     // Joining stored chunks can reconstruct a secret that no individual event
     // contained in full.
@@ -315,11 +345,16 @@ fn settle_in_store(
     let privacy = crate::privacy::load_config(coven_home).unwrap_or_default();
     let artifact = artifact.map(|text| crate::privacy::redact_text_with_config(&text, &privacy));
     let capped = artifact.as_deref().map(cap_artifact);
-    ledger::close_session_call(
+    let closed_by_caller = ledger::close_session_call(
         conn,
         session_id,
         &closing(status, &session.updated_at, &capped),
-    )
+    )?;
+    Ok(StoreSettlement {
+        presence,
+        session_is_terminal: true,
+        closed_by_caller,
+    })
 }
 
 /// How a call ended, with its result already cut by [`cap_artifact`].
@@ -2021,5 +2056,40 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].id, first);
         assert_eq!(calls[0].status, "completed");
+    }
+
+    #[test]
+    fn settle_session_with_refreshes_only_when_the_call_is_closed() {
+        let home = Home::new();
+        home.session("sess-live", "running");
+        home.session("sess-done", "killed");
+        let _live = home.call("sess-live");
+        let _done = home.call("sess-done");
+
+        let mut refreshes = 0usize;
+        assert!(
+            !settle_session_with(home.path(), &home.conn, "sess-none", None, |_, _| {
+                refreshes += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert!(
+            !settle_session_with(home.path(), &home.conn, "sess-live", None, |_, _| {
+                refreshes += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(refreshes, 0);
+
+        assert!(
+            settle_session_with(home.path(), &home.conn, "sess-done", None, |path, conn| {
+                refreshes += 1;
+                ledger::refresh_copy(path, conn)
+            })
+            .unwrap()
+        );
+        assert_eq!(refreshes, 1);
     }
 }

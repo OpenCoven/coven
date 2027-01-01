@@ -432,7 +432,7 @@ fn import(coven_home: &Path, conn: &Connection, incomplete: &mut bool) -> Result
     for call in &file.calls {
         if is_running(call) {
             if let Some(session) = call.session_id.as_deref() {
-                super::settle_in_store(coven_home, conn, session, None)?;
+                let _ = super::settle_in_store(coven_home, conn, session, None)?;
             }
         }
     }
