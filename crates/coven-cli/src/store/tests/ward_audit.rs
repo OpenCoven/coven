@@ -80,6 +80,57 @@ fn restore_publication_schema_is_idempotent_and_rejects_foreign_key_or_shape_dri
         )?,
         capacity_schema
     );
+    let stage_schema: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='table'
+         AND name='coven_restore_stage_capacity'",
+        [],
+        |row| row.get(0),
+    )?;
+    let stage_limits: (i64, i64) = conn.query_row(
+        "SELECT count_limit,bytes_limit FROM coven_restore_stage_capacity WHERE singleton=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(stage_limits, (64, 67_108_864));
+    assert!(conn
+        .execute(
+            "UPDATE coven_restore_stage_capacity SET count_limit=0 WHERE singleton=1",
+            [],
+        )
+        .is_err());
+    assert!(conn
+        .execute(
+            "UPDATE coven_restore_stage_capacity SET bytes_limit=0 WHERE singleton=1",
+            [],
+        )
+        .is_err());
+    assert_eq!(
+        conn.execute(
+            "UPDATE coven_restore_stage_capacity SET count_limit=65,bytes_limit=67108865
+             WHERE singleton=1",
+            [],
+        )?,
+        1
+    );
+    drop(conn);
+    let conn = open_store(&path)?;
+    assert_eq!(
+        conn.query_row(
+            "SELECT count_limit,bytes_limit FROM coven_restore_stage_capacity WHERE singleton=1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?,
+        (65, 67_108_865)
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table'
+             AND name='coven_restore_stage_capacity'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?,
+        stage_schema
+    );
     drop(conn);
 
     let malformed = temp.path().join("malformed-publication.sqlite3");
@@ -97,6 +148,13 @@ fn restore_publication_schema_is_idempotent_and_rejects_foreign_key_or_shape_dri
     let error = open_store(&malformed_capacity)
         .err()
         .expect("malformed publication capacity schema must fail closed");
+    assert!(format!("{error:#}").contains("restore publication schema"));
+    let malformed_stage_capacity = temp.path().join("malformed-stage-capacity.sqlite3");
+    Connection::open(&malformed_stage_capacity)?
+        .execute_batch("CREATE TABLE coven_restore_stage_capacity(singleton TEXT PRIMARY KEY)")?;
+    let error = open_store(&malformed_stage_capacity)
+        .err()
+        .expect("malformed stage capacity schema must fail closed");
     assert!(format!("{error:#}").contains("restore publication schema"));
     Ok(())
 }

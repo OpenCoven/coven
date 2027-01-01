@@ -29,6 +29,11 @@ const RESTORE_PUBLICATION_CAPACITY_TABLE_SQL: &str =
             per_window_limit INTEGER NOT NULL CHECK (per_window_limit > 0),
             store_limit INTEGER NOT NULL CHECK (store_limit > 0)
         )";
+const RESTORE_STAGE_CAPACITY_TABLE_SQL: &str = "CREATE TABLE coven_restore_stage_capacity (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            count_limit INTEGER NOT NULL CHECK (count_limit > 0),
+            bytes_limit INTEGER NOT NULL CHECK (bytes_limit > 0)
+        )";
 pub const WARD_AUDIT_WAL_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
 const FTS_BACKFILL_BATCH_SIZE: i64 = 1_000;
 const FTS_BACKFILL_COMPLETE_KEY: &str = "events_fts_backfill_complete";
@@ -807,6 +812,11 @@ fn ensure_restore_publications_schema(conn: &Connection) -> Result<()> {
             "coven_restore_publication_capacity",
             RESTORE_PUBLICATION_CAPACITY_TABLE_SQL,
         ),
+        (
+            "table",
+            "coven_restore_stage_capacity",
+            RESTORE_STAGE_CAPACITY_TABLE_SQL,
+        ),
     ] {
         let existing: Option<String> = conn
             .query_row(
@@ -832,6 +842,11 @@ fn ensure_restore_publications_schema(conn: &Connection) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO coven_restore_publication_capacity
          (singleton,per_window_limit,store_limit) VALUES (1,64,4096)",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO coven_restore_stage_capacity
+         (singleton,count_limit,bytes_limit) VALUES (1,64,67108864)",
         [],
     )?;
     Ok(())
