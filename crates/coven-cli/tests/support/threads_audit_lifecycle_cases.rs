@@ -2544,8 +2544,8 @@ fn terminal_audit_capacity_holds_replay_until_expansion() -> Result<()> {
         }
         fixture.stop_daemon()?;
         fixture.store()?.execute(
-            "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+1000000 WHERE singleton=1",
-            [],
+            "UPDATE coven_ward_audit_capacity SET limit_bytes=used_bytes+?1 WHERE singleton=1",
+            [1_000_000_i64],
         )?;
         fixture.start_daemon()?;
         tick_scheduler(fixture, capability)?;
