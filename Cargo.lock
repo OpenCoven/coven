@@ -1010,6 +1010,7 @@ dependencies = [
  "turbovec",
  "uuid",
  "walkdir",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
