@@ -504,6 +504,11 @@ attempts from `eval-loop/skips.jsonl`, never counted as iterations) and
 with only `skips.jsonl` is treated as active. The daemon never drives the loop;
 it reads what the CLI writes.
 
+When cases carry `tags`, `coven eval-loop noise finalize` and `status` also
+print per-tag results, and a `saturated` refusal names the weak tags. These
+appear in CLI output only: `state`, including `skips[]` and `noise[]`, never
+carries them, because they include held-out results.
+
 The CLI serializes run mutations across tracks and validates the run ID and
 track before adopting or releasing a run. In Git workspaces, commit your
 proposal before requesting `cases --split test`. That command binds scoring
