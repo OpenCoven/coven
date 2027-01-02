@@ -15,6 +15,7 @@ use crate::{transport::HttpResponse, ClientError};
 const MAX_RESPONSE_HEADERS_BYTES: usize = 64 * 1024;
 const ERROR_BROKEN_PIPE_CODE: i32 = 109;
 const ERROR_NO_DATA_CODE: i32 = 232;
+const READ_RETRY_DELAY: Duration = Duration::from_millis(10);
 const TRAILING_RESPONSE_BYTES: &str =
     "daemon sent bytes beyond its declared response Content-Length";
 #[cfg(windows)]
@@ -92,7 +93,13 @@ pub(crate) fn request_until(
     write_windows_pipe_with_deadline(&mut stream, request.as_bytes(), deadline, OPERATION)?;
     write_windows_pipe_with_deadline(&mut stream, body, deadline, OPERATION)?;
     Ok(TransportResponse {
-        response: read_response(&mut stream, deadline)?,
+        response: read_framed_response_with_sleep(
+            &mut WindowsPipeReader(&stream),
+            deadline,
+            MAX_RESPONSE_BODY_BYTES,
+            initial_read_delay(method, path),
+            std::thread::sleep,
+        )?,
         peer_identity,
         advertises_keep_alive: false,
     })
@@ -1045,12 +1052,18 @@ fn windows_pipe_connection_is_unavailable(error: &ClientError) -> bool {
     )
 }
 
-#[cfg(windows)]
-fn read_response(
-    stream: &mut std::fs::File,
-    deadline: Instant,
-) -> Result<HttpResponse, ClientError> {
-    read_windows_framed_response(stream, deadline, MAX_RESPONSE_BODY_BYTES)
+fn initial_read_delay(method: &str, path: &str) -> Duration {
+    // Match the canonical request built for ReadEndpoint::Events, including
+    // the first poll before the client has a cursor.
+    if method == "GET"
+        && path
+            .strip_prefix("/api/v1/events?sessionId=")
+            .is_some_and(|value| !value.is_empty() && !value.starts_with('&'))
+    {
+        Duration::from_millis(1)
+    } else {
+        READ_RETRY_DELAY
+    }
 }
 
 #[cfg(windows)]
@@ -1101,6 +1114,25 @@ fn read_framed_response<R: Read>(
     deadline: Instant,
     max_body_bytes: usize,
 ) -> Result<HttpResponse, ClientError> {
+    read_framed_response_with_sleep(
+        reader,
+        deadline,
+        max_body_bytes,
+        READ_RETRY_DELAY,
+        std::thread::sleep,
+    )
+}
+
+fn read_framed_response_with_sleep<R: Read>(
+    reader: &mut R,
+    deadline: Instant,
+    max_body_bytes: usize,
+    initial_delay: Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Result<HttpResponse, ClientError> {
+    // A fast reply can arrive just after the first nonblocking read.
+    // Back off on a stalled pipe and restart after each partial response.
+    let mut delay = initial_delay;
     let mut response = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 4096];
 
@@ -1157,7 +1189,10 @@ fn read_framed_response<R: Read>(
                     "connection closed before response completed".to_owned(),
                 ))
             }
-            Ok(read) => response.extend_from_slice(&chunk[..read]),
+            Ok(read) => {
+                response.extend_from_slice(&chunk[..read]);
+                delay = initial_delay;
+            }
             Err(error)
                 if error.raw_os_error() == Some(ERROR_NO_DATA_CODE)
                     || matches!(
@@ -1172,7 +1207,12 @@ fn read_framed_response<R: Read>(
                     if remaining.is_zero() {
                         return Err(read_response_timeout_error(response.is_empty()));
                     }
-                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                    if error.kind() == std::io::ErrorKind::TimedOut {
+                        sleep(remaining.min(READ_RETRY_DELAY));
+                    } else {
+                        sleep(remaining.min(delay));
+                        delay = (delay * 2).min(READ_RETRY_DELAY);
+                    }
                 }
             }
             Err(source) => {
@@ -1362,6 +1402,78 @@ mod tests {
 
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"{}");
+    }
+
+    fn scripted_read_delays(method: &str, path: &str) -> Vec<Duration> {
+        use std::io::{Error, ErrorKind};
+
+        struct Script(VecDeque<std::io::Result<&'static [u8]>>);
+        impl Read for Script {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let chunk = self.0.pop_front().unwrap_or(Ok(b""))?;
+                buf[..chunk.len()].copy_from_slice(chunk);
+                Ok(chunk.len())
+            }
+        }
+
+        let mut reader = Script(VecDeque::new());
+        for _ in 0..6 {
+            reader
+                .0
+                .push_back(Err(Error::from_raw_os_error(super::ERROR_NO_DATA_CODE)));
+        }
+        reader
+            .0
+            .push_back(Ok(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{"));
+        reader.0.push_back(Err(ErrorKind::WouldBlock.into()));
+        reader.0.push_back(Err(ErrorKind::Interrupted.into()));
+        reader.0.push_back(Err(ErrorKind::TimedOut.into()));
+        reader.0.push_back(Err(ErrorKind::WouldBlock.into()));
+        reader.0.push_back(Ok(b"}"));
+        let mut waits = Vec::new();
+        let response = super::read_framed_response_with_sleep(
+            &mut reader,
+            Instant::now() + Duration::from_secs(5),
+            1024,
+            super::initial_read_delay(method, path),
+            |delay| waits.push(delay),
+        )
+        .expect("the complete frame should be accepted");
+        assert_eq!(response.body, b"{}");
+        waits
+    }
+
+    #[test]
+    fn event_polls_back_off_and_restart_after_partial_responses() {
+        for path in [
+            "/api/v1/events?sessionId=s",
+            "/api/v1/events?sessionId=s&afterSeq=8&limit=512",
+        ] {
+            assert_eq!(
+                scripted_read_delays("GET", path),
+                [1, 2, 4, 8, 10, 10, 1, 10, 2].map(Duration::from_millis),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_requests_keep_the_fixed_read_delay() {
+        for (method, path) in [
+            ("GET", "/api/v1/health"),
+            ("POST", "/api/v1/events?sessionId=s"),
+            ("GET", "/api/v1/main-session/events"),
+            ("GET", "/api/v1/events/other?sessionId=s"),
+            ("GET", "/api/v1/events?sessionId=&limit=1"),
+            ("GET", "/api/v1/events?sessionId="),
+            ("GET", "/api/v1/events?afterSeq=8"),
+        ] {
+            assert_eq!(
+                scripted_read_delays(method, path),
+                [Duration::from_millis(10); 9],
+                "{method} {path}"
+            );
+        }
     }
 
     struct ChunkedReader {
