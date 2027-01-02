@@ -73,10 +73,11 @@ coven-runtime-spec = { git = "https://github.com/OpenCoven/coven-runtimes", tag 
 # The authority-boundary gate layer for familiar protected surfaces
 # (PHASE-0-DESIGN.md in OpenCoven/coven-threads; RFC-0001 §5). The daemon is
 # the only caller: familiar-controlled processes never reach this crate.
-# Threads v0.3.0 (coven-threads#148) adds the owner-attested outcome-unknown
-# close and ward_audit `current_v030`. Pin the release commit by full revision
+# Threads 0.4.0 (coven-threads#174, #176) tightens the automation-authority
+# profile and keeps ward_audit at `current_v030`. This revision is the 0.4.0
+# release candidate; the tag follows once this pin lands. Pin by full revision
 # so the upstream daemon compatibility check can verify the dependency.
-coven-threads-core = { git = "https://github.com/OpenCoven/coven-threads", rev = "5a4f2321419b079ce97f822b7ed3bf97d7b25017", version = "0.3.0" }
+coven-threads-core = { git = "https://github.com/OpenCoven/coven-threads", rev = "78318f9c32ce401535d634879363831db088ea10", version = "0.4.0" }
 # The Familiar Contract's own `familiar.embodiment_binding.v1` verifier, owned
 # and vector-tested in the contract repository (Runtime Authority Decision 2).
 # Pinned by revision: the crate embeds the contract's schemas and is never
