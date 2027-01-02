@@ -33,6 +33,7 @@ struct Claim {
     branch: String,
     agent_id: String,
     acquired_at: u64,
+    generation: Option<String>,
     expires_at: u64,
     head: Option<String>,
 }
@@ -88,6 +89,7 @@ pub(crate) fn run_wt_command(
 pub(crate) fn claim_acquire(branch: &str) -> Result<()> {
     let repo = Repo::discover()?;
     let _writer = claim_writer(&repo, "claim-acquire")?;
+    let allocation = BuildLock::acquire(&repo, branch)?;
     let agent_id = agent_id(&repo);
 
     // Creating the claim file is the only step that decides the race, so it
@@ -96,14 +98,27 @@ pub(crate) fn claim_acquire(branch: &str) -> Result<()> {
     // which is how one issue ends up with two agents and two PRs.
     for _ in 0..CLAIM_ACQUIRE_ATTEMPTS {
         let now = unix_now();
-        let claim = Claim {
+        let mut claim = Claim {
             branch: branch.to_string(),
             agent_id: agent_id.clone(),
             acquired_at: now,
+            generation: None,
             expires_at: now + claim_ttl_seconds(),
             head: current_head().ok(),
         };
 
+        if allocation.is_some() {
+            match read_claim(&repo, branch)? {
+                ClaimFileState::Parsed(old) if old.is_active(now) => {
+                    claim.acquired_at = old.acquired_at;
+                    claim.generation = old.generation;
+                }
+                ClaimFileState::Incomplete => {
+                    anyhow::bail!("incomplete issue claim, inspect before recovery")
+                }
+                _ => claim.generation = Some(new_generation(&repo, branch)?),
+            }
+        }
         if create_claim_exclusive(&repo, &claim)? {
             println!("claimed {branch} for {agent_id} until {}", claim.expires_at);
             return Ok(());
@@ -167,6 +182,7 @@ pub(crate) fn claim_acquire(branch: &str) -> Result<()> {
 pub(crate) fn claim_release(branch: &str) -> Result<()> {
     let repo = Repo::discover()?;
     let _writer = claim_writer(&repo, "claim-release")?;
+    let allocation = BuildLock::acquire(&repo, branch)?;
     let agent_id = agent_id(&repo);
     match read_claim(&repo, branch)? {
         ClaimFileState::Parsed(existing) => {
@@ -178,8 +194,12 @@ pub(crate) fn claim_release(branch: &str) -> Result<()> {
                     agent_id
                 );
             }
-            fs::remove_file(claim_path(&repo, branch))
-                .with_context(|| format!("failed to release claim for {branch}"))?;
+            if allocation.is_some() {
+                release_issue(&repo, &existing, branch)?;
+            } else {
+                fs::remove_file(claim_path(&repo, branch))
+                    .with_context(|| format!("failed to release claim for {branch}"))?;
+            }
             println!("released {branch}");
         }
         ClaimFileState::Incomplete => {
@@ -197,6 +217,7 @@ pub(crate) fn claim_release(branch: &str) -> Result<()> {
 pub(crate) fn claim_heartbeat(branch: &str) -> Result<()> {
     let repo = Repo::discover()?;
     let _writer = claim_writer(&repo, "claim-heartbeat")?;
+    let allocation = BuildLock::acquire(&repo, branch)?;
     let agent_id = agent_id(&repo);
     let now = unix_now();
     let mut claim = match read_claim(&repo, branch)? {
@@ -205,6 +226,7 @@ pub(crate) fn claim_heartbeat(branch: &str) -> Result<()> {
             branch: branch.to_string(),
             agent_id: agent_id.clone(),
             acquired_at: now,
+            generation: None,
             expires_at: now,
             head: current_head().ok(),
         },
@@ -221,6 +243,10 @@ pub(crate) fn claim_heartbeat(branch: &str) -> Result<()> {
             claim.agent_id,
             agent_id
         );
+    }
+    if allocation.is_some() && !claim.is_active(now) {
+        claim.generation = Some(new_generation(&repo, branch)?);
+        claim.acquired_at = now;
     }
     claim.agent_id = agent_id.clone();
     claim.expires_at = now + claim_ttl_seconds();
@@ -698,6 +724,9 @@ fn render_claim(claim: &Claim) -> String {
     rendered.push_str(&format!("agent_id={}\n", claim.agent_id));
     rendered.push_str(&format!("acquired_at={}\n", claim.acquired_at));
     rendered.push_str(&format!("expires_at={}\n", claim.expires_at));
+    if let Some(generation) = &claim.generation {
+        rendered.push_str(&format!("generation={generation}\n"));
+    }
     if let Some(head) = &claim.head {
         rendered.push_str(&format!("head={head}\n"));
     }
@@ -965,6 +994,7 @@ fn read_claim_file(path: &Path) -> Result<ClaimFileState> {
         agent_id,
         acquired_at,
         expires_at,
+        generation: value("generation"),
         head: value("head"),
     }))
 }
@@ -1001,14 +1031,185 @@ impl Repo {
             );
         }
         let root = PathBuf::from(git_stdout(["rev-parse", "--show-toplevel"])?.trim());
-        let common = PathBuf::from(git_stdout(["rev-parse", "--git-common-dir"])?.trim());
-        let common_dir = if common.is_absolute() {
-            common
-        } else {
-            root.join(common)
-        };
+        let common_dir = PathBuf::from(
+            git_stdout(["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim(),
+        );
         Ok(Self { root, common_dir })
     }
+}
+
+// Always take the maintenance lease first. The Python allocator uses the same
+// exclusive directory. Never clear a contended or interrupted writer's lock.
+struct BuildLock(PathBuf);
+
+impl BuildLock {
+    fn acquire(repo: &Repo, branch: &str) -> Result<Option<Self>> {
+        let slug = branch_slug(branch);
+        let lower = slug.to_ascii_lowercase();
+        let Some(number) = lower.strip_prefix("issue-") else {
+            return Ok(None);
+        };
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            branch == lower && !number.starts_with('0'),
+            "ambiguous issue claim name"
+        );
+        anyhow::ensure!(
+            !agent_id(repo).contains(['\r', '\n']),
+            "invalid issue claim agent"
+        );
+        let path = repo.common_dir.join("task-worktree-allocation.lock");
+        fs::create_dir(&path).context("allocation lock exists or unavailable, inspect owner")?;
+        let guard = Self(path);
+        fs::write(
+            guard.0.join("owner.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "pid": std::process::id(), "issue": number
+            }))?,
+        )?;
+        let claim = claim_path(repo, branch);
+        let claims = repo.common_dir.join("agent-claims");
+        anyhow::ensure!(
+            !claims.is_symlink() && !claim.is_symlink(),
+            "indirect issue claim"
+        );
+        let takeover = takeover_lock_path(&claim);
+        anyhow::ensure!(
+            !takeover.is_symlink() && !takeover.try_exists()?,
+            "issue takeover pending"
+        );
+        if claim.try_exists()? {
+            let raw = fs::read_to_string(&claim)?;
+            let mut seen = std::collections::HashSet::new();
+            for line in raw.lines() {
+                let (key, _) = line.split_once('=').context("malformed issue claim")?;
+                anyhow::ensure!(seen.insert(key), "ambiguous issue claim");
+            }
+            if let ClaimFileState::Parsed(old) = read_claim(repo, branch)? {
+                anyhow::ensure!(old.branch == branch, "claim name mismatch");
+            }
+        }
+        Ok(Some(guard))
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0.join("owner.json"));
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+// Rotate before exposing the new claim. A crash may invalidate an old
+// approval but must never grant it authority over a later acquisition.
+fn new_generation(repo: &Repo, branch: &str) -> Result<String> {
+    let directory = repo.common_dir.join("task-claim-generations");
+    anyhow::ensure!(!directory.is_symlink(), "indirect generation registry");
+    fs::create_dir_all(&directory)?;
+    anyhow::ensure!(!directory.join(branch).is_symlink(), "indirect generation");
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    file.write_all(id.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(branch))?;
+    sync_directory(&directory)?;
+    Ok(id)
+}
+
+fn release_issue(repo: &Repo, claim: &Claim, branch: &str) -> Result<()> {
+    let path = claim_path(repo, branch);
+    let registry = repo.common_dir.join("task-builds");
+    let target = repo.root.join("target");
+    anyhow::ensure!(!registry.is_symlink(), "indirect build registry");
+    let raw = fs::read(&path)?;
+    let mut staged = None;
+    if registry.try_exists()? || target.try_exists()? || target.is_symlink() {
+        // Use the helper embedded at compile time, never a script in the
+        // checkout. Isolated Python excludes user packages and PYTHONPATH.
+        let at = unix_now();
+        let plan = || -> Result<Vec<u8>> {
+            use std::process::Stdio;
+            let mut child = Command::new("python3")
+                .args(["-I", "-B", "-S", "-"])
+                .arg(&branch["issue-".len()..])
+                .arg(at.to_string())
+                .current_dir(&repo.root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("cannot run build release preflight")?;
+            let sent = child.stdin.take().context("preflight input unavailable")?.write_all(
+                concat!(include_str!("../../../scripts/task_builds.py"),
+                    "\ntry:\n    print(json.dumps(release_manifest(int(sys.argv[1]), int(sys.argv[2])), sort_keys=True))",
+                    "\nexcept (Held, ValueError, OSError) as error:\n    sys.exit(str(error))\n"
+                ).as_bytes()
+            );
+            let output = child.wait_with_output()?;
+            sent.context("cannot send embedded release preflight")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "build release preflight failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(output.stdout)
+        };
+        let manifest = plan()?;
+        let value: serde_json::Value = serde_json::from_slice(&manifest)?;
+        if !value.is_null() {
+            let id = claim
+                .generation
+                .as_deref()
+                .context("missing claim generation")?;
+            anyhow::ensure!(
+                id.len() == 32
+                    && id.bytes().all(|c| c.is_ascii_hexdigit())
+                    && value["generation"] == id,
+                "generation mismatch"
+            );
+            let destination = registry.join(format!("{id}.release"));
+            anyhow::ensure!(
+                !destination.is_symlink() && !destination.try_exists()?,
+                "release receipt already exists"
+            );
+            let mut file = tempfile::NamedTempFile::new_in(&registry)?;
+            file.write_all(&manifest)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o400))?;
+            }
+            file.as_file().sync_all()?;
+            staged = Some((file, destination));
+        }
+        anyhow::ensure!(
+            plan()? == manifest,
+            "build release changed during preflight"
+        );
+    }
+    anyhow::ensure!(
+        fs::read(&path)? == raw && !path.is_symlink(),
+        "claim changed during release"
+    );
+    fs::remove_file(&path)?;
+    if let Some((file, destination)) = staged {
+        sync_directory(&repo.common_dir.join("agent-claims"))?;
+        file.persist_noclobber(destination)
+            .context("claim removed without completed receipt, preserve registration")?;
+        sync_directory(&registry).context("release committed, verify receipt durability")?;
+    }
+    Ok(())
 }
 
 fn claim_writer(repo: &Repo, kind: &str) -> Result<crate::maintenance_gate::WriterLease> {
@@ -1318,6 +1519,7 @@ mod tests {
             branch: "feat/sample".to_string(),
             agent_id: "agent-a".to_string(),
             acquired_at: NEW_YEAR_2026_EPOCH,
+            generation: None,
             expires_at: NEW_YEAR_2026_EPOCH + 3600,
             head: Some("abc123".to_string()),
         }

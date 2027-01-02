@@ -75,6 +75,25 @@ Anything else is reported as `skipped` with the reason, left in place, and the c
 
 The open-file check sees only processes your user may inspect. If a removal is interrupted, `build-list` shows the `remainder` path; inspect it and get the owner's decision rather than retrying. Never point these commands at folders under `~/.coven`.
 
+### Review before releasing a claim
+
+The proposed commands below are for isolated qualification until separately approved for rollout. Allocation warns about unresolved records without changing branch or worktree budgets. Use `python3 scripts/task-worktree.py build-report --limit 50` to review the registry. Pass the returned `next` value to `--cursor` with unchanged filters, or restart if observations change. Filter with `--issue` or `--session`. Unfiltered pages also show unknown targets without a Cargo marker. An absent leaf, an unavailable parent, a replaced folder and an interrupted removal require different decisions. Preserve every uncertain or existing orphan folder for its owner.
+
+Run `python3 scripts/task-worktree.py build-preflight --issue 42` in the original claimed worktree after closing builds. Inspect every unresolved item and stop on failure. This check covers the issue and worktree across sessions. The proposed client checks the issue and current checkout again under the shared allocation lock during `coven claim release issue-42`. For a build registry or local target it requires Python 3 and uses the helper embedded in the client at compile time. A missing interpreter, unreadable registration, unapproved build or unknown local target stops release. Use this client and its matching helper together in disposable fixtures only.
+
+Each new numeric issue claim has a unique generation, recorded under `task-claim-generations/` in the common Git directory. A live refresh retains it. A later acquisition invalidates unused handoffs, even for the same agent in the same second. Existing claims without generation metadata cannot approve historical work. Preserve legacy records and obtain a separate owner decision.
+
+For an independently confirmed absent folder only, the registering agent with a live claim can approve a handoff. Use the original session and exact path and digest from a fresh report. Never create a registration or acquire a claim to authorize historical cleanup. A missing recorded folder identity or parent identity blocks reconciliation, including registrations made before Cargo created the folder and never refreshed by the owner.
+
+```sh
+set -- --issue 42 --session "$session" --path "$exact_path" --digest "$digest"
+python3 scripts/task-worktree.py build-approve "$@"
+```
+
+After reviewing the dry run and obtaining explicit per-record permission, repeat with `--apply`. Run preflight again, verify the approved handoff, then release the original claim through the matching client. Verify the generation-named `.release` receipt under `task-builds/` covers every approved digest. A missing claim file alone never proves release. If claim removal succeeds but receipt publication fails, preserve all metadata for review and stop. Within one hour of approval, dry-run `python3 scripts/task-worktree.py build-reconcile "$@"`. Reconfirm storage and authority before repeating with `--apply`. Stop if any claim, takeover, overlap, remainder or replacement appears. Neither command removes a directory.
+
+Inspect `build-report` and the matching digest-named approval and receipt under the common Git directory's `task-builds/`. A receipt records the original registration and its logical cleared state. The original JSON stays intact until a new registration. Only a published receipt counts after interruption. A partial file alone has no effect. If durability is uncertain, inspect the receipt before further action. Preserve expired decisions and unreadable journals for owner review. Never delete journals to retry. Prior helper versions ignore receipts and can show the original registration again. Keep all writers on a consistent reviewed version before rollout.
+
 ## Publish
 
 After required verification, run `python3 scripts/task-worktree.py publish --issue 42 --expected-head <verified-sha> --expected-branch <verified-branch>` from the claimed task worktree. Publication uses the same common-Git lock as allocation and reads all live heads from origin's single effective push destination instead of cached tracking refs or a different fetch URL. Multiple push destinations are refused. It refuses main and detached HEAD. A new remote branch may be created only if it fits the 48-branch budget; an empty expected-SHA lease prevents replacing a branch created concurrently. Existing remote tasks may continue above the cap, but updates remain fast-forward-only. The push is bound to the exact selected HEAD and destination, and hosted CI/protected delivery remain separate gates.

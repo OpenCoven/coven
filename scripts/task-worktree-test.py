@@ -120,7 +120,12 @@ class BuildTests(GitFixture):
         self.env.update(HOME=str(self.root), USER='tester')
 
     def claim(self, issue=42, agent='tester@task-42', seconds=600):
+        epochs = self.repo / '.git/task-claim-generations'
+        epochs.mkdir(exist_ok=True)
+        generation = os.urandom(16).hex()
+        (epochs / f'issue-{issue}').write_text(generation)
         (self.claims / f'issue-{issue}').write_text(
+            f'generation={generation}\n'
             f'branch=issue-{issue}\nagent_id={agent}\nacquired_at=1\nexpires_at={int(time.time()) + seconds}\nhead=0\n')
 
     def cargo_output(self, path=None, profile='debug'):
@@ -218,6 +223,8 @@ class BuildTests(GitFixture):
             'Git metadata in debug/build/a/out': lambda: [
                 (self.target / 'debug/build/a/out' / name).mkdir() for name in ('HEAD', 'objects', 'refs')],
             'outside Cargo\'s layout, such as: gate.log': lambda: (self.target / 'gate.log').write_text('log'),
+            'such as: package/': lambda: [(self.target / 'package').mkdir(),
+                                         (self.target / 'package/app.crate').write_bytes(b'package')],
             'such as: debug/notes': lambda: (self.target / 'debug/notes').write_text('text'),
             'such as: tmp/case/out.txt': lambda: [(self.target / 'tmp/case').mkdir(parents=True),
                                                   (self.target / 'tmp/case/out.txt').write_text('x')],
@@ -439,6 +446,233 @@ class BuildTests(GitFixture):
         result = self.tool('build-register', '--issue', 42, '--familiar', 'cody', '--session', 'one')
         self.assertIn('overlaps a folder', result.stderr)
         self.assertTrue(remainder.exists())
+
+    def release_fixture(self):
+        module = self.module()
+        with self.inside_task():
+            proof = module.release_manifest(42, int(time.time()))
+            path = module.records_dir() / (proof['generation'] + '.release')
+            (self.claims / 'issue-42').unlink()
+            module.publish_once(path, proof, lambda: None)
+
+    def test_lost_claim_is_not_a_release(self):
+        args = self.absent_args()
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 0)
+        (self.claims / 'issue-42').unlink()
+        result = self.tool('build-reconcile', *args, '--apply')
+        self.assertIn('require matching explicit release receipt', result.stderr)
+        self.assertEqual(len(self.listed()['review']), 1)
+
+    def test_later_generation_invalidates_unused_release(self):
+        args = self.absent_args()
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 0)
+        self.release_fixture()
+        self.claim()
+        (self.claims / 'issue-42').unlink()
+        result = self.tool('build-reconcile', *args, '--apply')
+        self.assertIn('require matching explicit release receipt', result.stderr)
+
+    def absent_args(self):
+        self.cargo_output()
+        self.register()
+        self.target.rename(self.root / 'retained')
+        row = json.loads(self.tool('build-report').stdout)['rows'][0]
+        self.assertEqual(row['status'], 'absent')
+        self.assertEqual(row['agent'], 'tester@task-42')
+        self.assertIsNotNone(row['identity'])
+        return ['--issue', '42', '--session', 'one', '--path', str(self.target), '--digest', row['digest']]
+
+    def test_owner_handoff_absent_receipt_and_replay(self):
+        args = self.absent_args()
+        registry = self.repo / '.git/task-builds'
+        before = self.snapshot(registry)
+        self.assertEqual(self.tool('build-approve', *args).returncode, 0)
+        self.assertEqual(before, self.snapshot(registry))
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 0)
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 1)
+        self.release_fixture()
+        approved = self.snapshot(registry)
+        self.assertEqual(self.tool('build-reconcile', *args).returncode, 0)
+        self.assertEqual(approved, self.snapshot(registry))
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 0)
+        receipt = next(registry.glob('*.receipt'))
+        transaction = json.loads(receipt.read_text())
+        self.assertEqual(transaction['after'], dict(transaction['before'], state='cleared'))
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o400)
+        self.assertEqual(self.listed()['review'], [])
+        snapshot = self.snapshot(registry)
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 1)
+        self.assertEqual(snapshot, self.snapshot(registry))
+        self.assertTrue((self.root / 'retained/debug/app').is_file())
+        self.assertFalse(self.target.exists())
+        self.claim()
+        self.register()
+        self.assertEqual(len(self.listed()['active']), 1)
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 1)
+
+    def test_approval_bound_to_record_owner_and_release(self):
+        args = self.absent_args()
+        directory = self.repo / '.git/task-builds'
+        before = self.snapshot(directory)
+        for pos, value in [(1, '43'), (3, 'wrong'), (5, str(self.target).upper()), (7, 'f' * 64)]:
+            invalid = args.copy()
+            invalid[pos] = value
+            self.assertEqual(self.tool('build-approve', *invalid, '--apply').returncode, 1)
+        claim = self.claims / 'issue-42'
+        claim.write_text(claim.read_text().replace('acquired_at=1', 'acquired_at=2'))
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 1)
+        for owner, seconds in [('other', 600), ('tester@task-42', -1)]:
+            self.claim(agent=owner, seconds=seconds)
+            self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 1)
+        (self.claims / 'issue-42').unlink()
+        for action in ['build-approve', 'build-reconcile']:
+            self.assertEqual(self.tool(action, *args, '--apply').returncode, 1)
+        self.assertEqual(before, self.snapshot(directory))
+
+    def test_unavailable_and_reused_storage_remains_protected(self):
+        args = self.absent_args()
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 0)
+        self.release_fixture()
+        registry = self.repo / '.git/task-builds'
+        before = self.snapshot(registry)
+        for name in ['TARGET', '.target.clearing-a', 'target']:
+            candidate = self.task / name
+            candidate.mkdir()
+            self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 1)
+            self.assertTrue(candidate.is_dir())
+            candidate.rmdir()
+        self.target.symlink_to(self.root / 'retained')
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 1)
+        self.assertTrue(self.target.is_symlink())
+        self.target.unlink()
+        self.task.rename(self.root / 'offline')
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply', cwd=self.repo).returncode, 1)
+        self.task.mkdir()
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply', cwd=self.repo).returncode, 1)
+        self.assertEqual(before, self.snapshot(registry))
+
+    def test_report_pages_and_preflight(self):
+        self.cargo_output()
+        self.register()
+        primary = self.repo / 'target'
+        primary.mkdir()
+        snapshot = self.snapshot()
+        self.assertEqual(self.tool('build-preflight', '--issue', 42).returncode, 1)
+        first = json.loads(self.tool('build-report', '--limit', 1).stdout)
+        self.assertEqual(first['rows'][0]['status'], 'active')
+        second = json.loads(self.tool('build-report', '--cursor', first['next']).stdout)
+        self.assertEqual(second['rows'][0]['status'], 'unknown')
+        self.assertEqual(second['rows'][0]['path'], str(primary))
+        self.assertIsNone(second['next'])
+        self.assertEqual(snapshot, self.snapshot())
+        self.target.rename(self.root / 'held')
+        self.cargo_output()
+        self.assertEqual(self.tool('build-report', '--cursor', first['next']).returncode, 1)
+        self.assertEqual(json.loads(self.tool('build-report').stdout)['rows'][0]['status'], 'replaced')
+        self.claim(seconds=-1)
+        self.assertEqual(self.tool('build-preflight', '--issue', 42).returncode, 1)
+
+    def test_common_lock_and_interrupted_commit(self):
+        args = self.absent_args()
+        lock = self.repo / '.git/task-worktree-allocation.lock'
+        lock.mkdir()
+        for action in ['build-approve', 'build-reconcile']:
+            result = self.tool(action, *args, '--apply')
+            self.assertIn('allocation lock exists', result.stderr)
+        self.assertIn('allocation lock exists', self.close('--delete').stderr)
+        lock.rmdir()
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 0)
+        self.release_fixture()
+        module = self.module()
+        request = argparse.Namespace(command='build-reconcile', issue=42, session='one',
+                                     path=args[5], digest=args[7], apply=True)
+        registry = self.repo / '.git/task-builds'
+        before = self.snapshot(registry)
+        with self.inside_task(), mock.patch.object(module.os, 'link', side_effect=OSError('interruption')):
+            with self.assertRaises(OSError):
+                module.reconcile(request)
+        self.assertEqual(self.snapshot(registry), before)
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 0)
+
+    def test_allocation_warns_without_changing_limits(self):
+        self.register()
+        result = self.tool('create', '--issue', 43, '--branch', 'fix/43', '--path', self.root / 'other')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('unresolved build records', result.stderr)
+        state = json.loads(self.tool('check').stdout)
+        self.assertEqual(state['counts']['task worktrees'], 2)
+        self.assertEqual(state['limits']['local branches'], 36)
+
+
+    def test_concurrent_registration_one_owner(self):
+        self.cargo_output()
+        commands = [[sys.executable, str(SCRIPT), 'build-register', '--issue', '42',
+                     '--familiar', 'cody', '--session', session] for session in ('red', 'blue')]
+        running = [subprocess.Popen(cmd, env=self.env, cwd=self.task, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE) for cmd in commands]
+        results = [proc.communicate() for proc in running]
+        self.assertEqual(sorted(proc.returncode for proc in running), [0, 1], results)
+        winner = next(json.loads(out) for out, _ in results if out)
+        self.assertEqual([r['session'] for r in self.listed()['active']], [winner['session']])
+
+    def test_release_races_and_expiry(self):
+        args = self.absent_args()
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 0)
+        ready = self.tool('build-preflight', '--issue', 42)
+        self.assertEqual(ready.returncode, 0, ready.stderr)
+        self.assertEqual(json.loads(ready.stdout)['approved'][0]['digest'], args[7])
+        claim = self.claims / 'issue-42'
+        self.release_fixture()
+        module = self.module()
+        request = argparse.Namespace(command='build-reconcile', issue=42, session='one',
+                                     path=args[5], digest=args[7], apply=True)
+        registry = self.repo / '.git/task-builds'
+        before = self.snapshot(registry)
+        publish = module.publish_once
+        with self.inside_task():
+            for item in [claim, self.claims / '@issue-42.takeover', self.target]:
+                def intervene(destination, payload, recheck):
+                    item.write_text('foreign')
+                    publish(destination, payload, recheck)
+                with mock.patch.object(module, 'publish_once', intervene), self.assertRaises(module.Held):
+                    module.reconcile(request)
+                self.assertEqual(item.read_text(), 'foreign')
+                item.unlink()
+            with mock.patch.object(module.time, 'time', return_value=time.time() + 3601):
+                with self.assertRaisesRegex(module.Held, 'expired'):
+                    module.reconcile(request)
+        self.assertEqual(before, self.snapshot(registry))
+
+    def test_committed_receipt_after_failed_directory_sync(self):
+        args = self.absent_args()
+        self.assertEqual(self.tool('build-approve', *args, '--apply').returncode, 0)
+        self.release_fixture()
+        module = self.module()
+        request = argparse.Namespace(command='build-reconcile', issue=42, session='one',
+                                     path=args[5], digest=args[7], apply=True)
+        with self.inside_task(), mock.patch.object(module.os, 'fsync', side_effect=[None, OSError()]):
+            with self.assertRaisesRegex(module.Held, 'committed'):
+                module.reconcile(request)
+        self.assertEqual(self.listed()['review'], [])
+        receipt = next((self.repo / '.git/task-builds').glob('*.receipt'))
+        receipt.chmod(0o600)
+        receipt.write_text('{}')
+        receipt.chmod(0o400)
+        self.assertTrue(self.listed()['unreadable_records'])
+        self.assertEqual(self.tool('build-reconcile', *args, '--apply').returncode, 1)
+
+    def test_no_inferred_identity_or_foreign_writes(self):
+        self.register()
+        registry = self.repo / '.git/task-builds'
+        foreign = self.register('--path', self.root / 'other', session='two')
+        before = self.snapshot(registry)
+        row = json.loads(self.tool('build-report', '--session', 'one').stdout)['rows'][0]
+        self.assertIsNone(row['identity'])
+        result = self.tool('build-approve', '--issue', 42, '--session', 'one', '--path',
+                           self.target, '--digest', row['digest'], '--apply')
+        self.assertIn('unverified registration', result.stderr)
+        self.assertEqual(before, self.snapshot(registry))
+        self.assertIn(foreign['path'], [r['path'] for r in self.listed()['active']])
 
 
 class AllocationTests(GitFixture):

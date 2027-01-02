@@ -4,7 +4,7 @@
 Only build-close --delete removes anything: the calling task's own Cargo output.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -13,6 +13,8 @@ import re
 import stat
 import subprocess
 import sys
+
+sys.dont_write_bytecode = True  # Read-only commands must not populate scripts/__pycache__.
 
 LIMITS = {'task worktrees': 24, 'local branches': 36, 'origin branches': 48, 'stray remote refs': 0}
 
@@ -87,10 +89,12 @@ def create(args):
         start = 'refs/remotes/origin/main'
         subprocess.run(['git', 'rev-parse', '--verify', start + '^{commit}'], check=True, stdout=subprocess.DEVNULL)
         check(inventory(), creating=True)
+        import task_builds
+        task_builds.warn_unresolved()
         subprocess.run(['git', 'worktree', 'add', '--no-track', '-b', args.branch, str(destination), start], check=True)
         print(f'Retain evidence only under {EVIDENCE / str(args.issue)}. Use temporary storage for builds.')
         print(f'Created issue-{args.issue} task worktree. Enter it, then run: coven claim acquire issue-{args.issue}')
-        print('Before building, record the build folder with build-register; clear it with build-close when the task ends.')
+        print('Use build-register before building. Run build-close and build-preflight before releasing the claim.')
 
 
 def record_publication_exception(args, branch, head, count):
@@ -236,6 +240,20 @@ def main():
     registration.add_argument('--path', help='build folder, such as a CARGO_TARGET_DIR (default: this worktree\'s target)')
     registration.add_argument('--review-by', metavar='YYYY-MM-DD', help='default: 14 days from now')
     commands.add_parser('build-list', help='show owned, review and unregistered build folders; changes nothing')
+    report = commands.add_parser('build-report', help='page through build ownership and observed identity')
+    report.add_argument('--limit', type=int, default=25)
+    report.add_argument('--cursor')
+    report.add_argument('--issue', type=int)
+    report.add_argument('--session')
+    preflight = commands.add_parser('build-preflight', help='check this worktree before releasing its claim')
+    preflight.add_argument('--issue', type=int, required=True)
+    for name in ('build-approve', 'build-reconcile'):
+        action = commands.add_parser(name, help='absent registration metadata only, dry run by default')
+        action.add_argument('--issue', type=int, required=True)
+        action.add_argument('--session', required=True)
+        action.add_argument('--path', required=True)
+        action.add_argument('--digest', required=True)
+        action.add_argument('--apply', action='store_true')
     closing = commands.add_parser('build-close', help='check this task\'s own build folders; a dry run without --delete')
     closing.add_argument('--path', help='only this registered folder')
     closing.add_argument('--keep', action='append', default=[], metavar='FILE',
@@ -254,12 +272,21 @@ def main():
         elif args.command.startswith('build-'):
             import task_builds
             try:
-                if args.command == 'build-register':
-                    task_builds.register(args)
-                elif args.command == 'build-close':
-                    return task_builds.close(args, evidence_path)
-                else:
-                    print(json.dumps(task_builds.listing(), indent=2))
+                writing = (args.command == 'build-register' or getattr(args, 'delete', False)
+                           or getattr(args, 'apply', False))
+                with allocation_lock(args.issue) if writing else nullcontext():
+                    if args.command == 'build-register':
+                        task_builds.register(args)
+                    elif args.command == 'build-close':
+                        return task_builds.close(args, evidence_path)
+                    elif args.command == 'build-report':
+                        print(json.dumps(task_builds.report(args), indent=2))
+                    elif args.command == 'build-preflight':
+                        return task_builds.preflight(args.issue)
+                    elif args.command in ('build-approve', 'build-reconcile'):
+                        print(json.dumps(task_builds.reconcile(args), indent=2))
+                    else:
+                        print(json.dumps(task_builds.listing(), indent=2))
             except task_builds.Held as reason:
                 raise ValueError(str(reason)) from None
         elif args.command in ('create', 'publish'):

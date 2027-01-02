@@ -689,6 +689,141 @@ fn installed_pre_push_requires_merge_intent_for_primary_and_consumes_it() -> any
     Ok(())
 }
 
+#[test]
+fn issue_claim_generations_and_foreign_lock() -> anyhow::Result<()> {
+    let repo = TestRepo::new()?;
+    let issue = "issue-42";
+    let run = |action| repo.coven(["claim", action, issue]);
+    assert_success("acquire", &run("acquire")?);
+    let epoch = repo.claim_field(issue, "generation")?;
+    let lock = repo.git_common_dir()?.join("task-worktree-allocation.lock");
+    fs::create_dir(&lock)?;
+    for action in ["acquire", "heartbeat", "release"] {
+        let blocked = run(action)?;
+        assert_failure(action, &blocked);
+        assert_stderr_contains(action, &blocked, "allocation lock");
+        assert!(lock.is_dir());
+    }
+    fs::remove_dir(&lock)?;
+    for action in ["heartbeat", "acquire"] {
+        assert_success(action, &run(action)?);
+        assert_eq!(repo.claim_field(issue, "generation")?, epoch);
+    }
+    assert_failure("alias", &repo.coven(["claim", "release", "issue/42"])?);
+    assert_success("release", &run("release")?);
+    assert_success("reacquire", &run("acquire")?);
+    assert_ne!(repo.claim_field(issue, "generation")?, epoch);
+    let path = repo.claim_path(issue)?;
+    let duplicate = format!("{}generation={epoch}\n", fs::read_to_string(&path)?);
+    fs::write(&path, &duplicate)?;
+    assert_failure("ambiguous", &run("release")?);
+    assert_eq!(fs::read_to_string(path)?, duplicate);
+    Ok(())
+}
+
+#[test]
+fn issue_release_requires_the_complete_approved_set() -> anyhow::Result<()> {
+    let repo = TestRepo::new()?;
+    let task = repo.add_worktree("builder", "fix/build")?;
+    let env = [("COVEN_AGENT_ID", "builder")];
+    let claim = |action| repo.coven_in_with_env(&task, ["claim", action, "issue-42"], env);
+    assert_success("claim", &claim("acquire")?);
+    let tool = |args: &[&str]| {
+        Command::new("python3")
+            .arg("-B")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/task-worktree.py"
+            ))
+            .args(args)
+            .env("COVEN_AGENT_ID", "builder")
+            .env("HOME", repo._temp.path())
+            .current_dir(&task)
+            .output()
+    };
+    let root = repo._temp.path().canonicalize()?;
+    let mut records = Vec::new();
+    for name in ["alpha", "beta"] {
+        let target = root.join(name);
+        fs::create_dir(&target)?;
+        fs::write(target.join("CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n")?;
+        fs::write(target.join("keep"), "preserve")?;
+        let path = target.to_str().unwrap();
+        assert_success(
+            "register",
+            &tool(&[
+                "build-register",
+                "--issue",
+                "42",
+                "--session",
+                name,
+                "--familiar",
+                "test",
+                "--path",
+                path,
+            ])?,
+        );
+        fs::rename(&target, root.join(format!("{name}-held")))?;
+        let report = tool(&["build-report", "--session", name])?;
+        assert_success("report", &report);
+        let row: serde_json::Value = serde_json::from_slice(&report.stdout)?;
+        let digest = row["rows"][0]["digest"].as_str().unwrap();
+        let params = [
+            "--issue",
+            "42",
+            "--session",
+            name,
+            "--path",
+            path,
+            "--digest",
+            digest,
+            "--apply",
+        ];
+        let blocked = claim("release")?;
+        assert_failure("outstanding registration", &blocked);
+        assert_stderr_contains("preflight", &blocked, "unresolved builds");
+        assert!(repo.claim_path("issue-42")?.exists());
+        assert_success(
+            "approve",
+            &tool(&[&["build-approve"][..], &params].concat())?,
+        );
+        records.push((name, target.clone(), digest.to_owned()));
+    }
+    fs::create_dir(task.join("target"))?;
+    assert_failure("unknown target", &claim("release")?);
+    fs::remove_dir(task.join("target"))?;
+    let id = repo.claim_field("issue-42", "generation")?;
+    assert_success("approved release", &claim("release")?);
+    let receipt = repo
+        .git_common_dir()?
+        .join("task-builds")
+        .join(format!("{id}.release"));
+    assert_eq!(fs::metadata(&receipt)?.permissions().mode() & 0o777, 0o400);
+    let proof: serde_json::Value = serde_json::from_slice(&fs::read(receipt)?)?;
+    assert_eq!(proof["approvals"].as_object().unwrap().len(), 2);
+    for (name, target, digest) in records {
+        let args = [
+            "build-reconcile",
+            "--issue",
+            "42",
+            "--session",
+            name,
+            "--path",
+            target.to_str().unwrap(),
+            "--digest",
+            &digest,
+            "--apply",
+        ];
+        assert_success("reconcile", &tool(&args)?);
+        assert_failure("replay", &tool(&args)?);
+        assert_eq!(
+            fs::read_to_string(root.join(format!("{name}-held/keep")))?,
+            "preserve"
+        );
+    }
+    Ok(())
+}
+
 struct TestRepo {
     _temp: tempfile::TempDir,
     path: PathBuf,
