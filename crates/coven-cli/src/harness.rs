@@ -80,9 +80,18 @@ pub enum LaunchPolicy {
     /// `COVEN_CLAUDE_BYPASS_PERMISSIONS` opt-in from adding a second,
     /// contradictory `--permission-mode`.
     EnforcedPermission(Permission),
+    /// A main-session scope whose permission was fixed as read-only on its
+    /// first turn. Stricter than `EnforcedPermission(ReadOnly)`, which
+    /// dispatches use and which keeps the shell: this one offers Claude Code
+    /// only [`READ_ONLY_SCOPE_TOOLS`], no MCP servers, and its own settings
+    /// file. Bundled Claude streams only.
+    ReadOnlyScope,
     /// Fresh Antigravity stream. The daemon closes stdin after the approved prompt.
     AntigravityEditTurn,
 }
+
+/// The only tools a [`LaunchPolicy::ReadOnlyScope`] launch offers.
+pub const READ_ONLY_SCOPE_TOOLS: &str = "Read,Glob,Grep";
 
 impl LaunchPolicy {
     pub fn unattended_workspace_write(add_dirs: Vec<String>) -> Self {
@@ -193,6 +202,7 @@ impl<'a> HarnessLaunchOptions<'a> {
     pub fn effective_permission(self) -> Option<Permission> {
         match self.launch_policy {
             Some(LaunchPolicy::EnforcedPermission(permission)) => Some(*permission),
+            Some(LaunchPolicy::ReadOnlyScope) => Some(Permission::ReadOnly),
             _ => self.permission,
         }
     }
@@ -2547,6 +2557,11 @@ pub fn command_parts_with_specs(
         !scoped_write || (spec.id == "claude" && spec.source == "bundled"),
         "writeScope requires the bundled Claude adapter"
     );
+    anyhow::ensure!(
+        !matches!(options.launch_policy, Some(LaunchPolicy::ReadOnlyScope))
+            || (spec.id == "claude" && spec.source == "bundled"),
+        "a read-only main session requires the bundled Claude adapter"
+    );
     if matches!(
         options.launch_policy,
         Some(LaunchPolicy::AntigravityEditTurn)
@@ -2561,6 +2576,7 @@ pub fn command_parts_with_specs(
     }
     let enforced_permission = match options.launch_policy {
         Some(LaunchPolicy::EnforcedPermission(permission)) => Some(*permission),
+        Some(LaunchPolicy::ReadOnlyScope) => Some(Permission::ReadOnly),
         _ => None,
     };
     // An enforced permission is the only permission flag the harness may
@@ -2830,6 +2846,20 @@ pub fn launch_policy_args(
         // Its arguments are the harness's own sandbox arguments, built with
         // the adapter spec in `command_parts_with_specs`.
         return Ok(Vec::new());
+    }
+    if let LaunchPolicy::ReadOnlyScope = policy {
+        anyhow::ensure!(
+            harness_id == "claude" && mode == HarnessLaunchMode::Stream,
+            "a read-only main session is supported only for Claude streamed launches"
+        );
+        // Plan mode comes from the adapter's sandbox arguments and the deny
+        // rules from `claude_policy`. A deny list misses tools that do not
+        // exist yet, so the tool list itself is closed here.
+        return Ok(vec![
+            "--tools".into(),
+            READ_ONLY_SCOPE_TOOLS.into(),
+            "--strict-mcp-config".into(),
+        ]);
     }
     if let LaunchPolicy::ClaudeScopedWrite(scope) = policy {
         anyhow::ensure!(

@@ -1862,6 +1862,26 @@ mod tests {
     }
 
     #[test]
+    fn continuing_a_read_only_scope_by_reference_stays_read_only() {
+        let before = Runtime::default();
+        let (daemon, _first, reference) = home_conversation(&before);
+        daemon
+            .home
+            .conn
+            .execute("UPDATE main_sessions SET permission = 'read-only'", [])
+            .unwrap();
+        let after_restart = Runtime::default();
+
+        let (status, body) = continue_with(&daemon, &after_restart, OWNER, &reference);
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["conversation"], "resume");
+        assert_eq!(
+            after_restart.launches.borrow()[0].launch_policy,
+            Some(crate::harness::LaunchPolicy::ReadOnlyScope)
+        );
+    }
+
+    #[test]
     fn a_stale_resume_is_reported_and_starts_no_new_exchange() {
         let before = Runtime::default();
         let (daemon, _first, reference) = home_conversation(&before);

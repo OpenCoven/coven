@@ -47,8 +47,9 @@ use crate::{
     api_response::{api_error, json_response, ApiResponse},
     harness::harness_supports_stream_mode,
     main_session::{
-        self, MainSessionRecord, MainSessionSettings, RotatedMainSession, StaleIdRotation,
-        DEFAULT_MAIN_SESSION_FAMILIAR_ID, DEFAULT_MAIN_SESSION_HARNESS, INSTANCE_MAIN_SCOPE_KEY,
+        self, MainSessionPermission, MainSessionRecord, MainSessionSettings, RotatedMainSession,
+        StaleIdRotation, DEFAULT_MAIN_SESSION_FAMILIAR_ID, DEFAULT_MAIN_SESSION_HARNESS,
+        INSTANCE_MAIN_SCOPE_KEY,
     },
     main_session_compaction, main_session_notices, main_session_transcript,
     request_authority::RequestAuthority,
@@ -154,6 +155,64 @@ fn unsupported_main_harness(harness: &str) -> Result<ApiResponse> {
         "Main-session continuity currently supports Claude and Codex.",
         Some(json!({"harness":harness})),
     )
+}
+
+fn requested_permission(payload: &Value) -> Result<Option<MainSessionPermission>> {
+    optional_setting(payload, "permission")?
+        .map(MainSessionPermission::parse)
+        .transpose()
+}
+
+fn unsupported_permission(permission: MainSessionPermission, harness: &str) -> Result<ApiResponse> {
+    api_error(
+        400,
+        "unsupported_main_session_permission",
+        "A read-only main session is supported only on Claude.",
+        Some(json!({ "permission": permission.as_str(), "harness": harness })),
+    )
+}
+
+/// `fields` of `record` differ from what the request named.
+fn settings_mismatch(
+    scope: &str,
+    fields: &[&str],
+    record: &MainSessionRecord,
+) -> Result<ApiResponse> {
+    let message = if fields.contains(&"permission") {
+        "The main session already exists with a different permission, which is fixed for its scope; use another scope."
+    } else {
+        "The main session already exists with different settings; reset it with the new settings to change them."
+    };
+    api_error(
+        409,
+        "main_session_mismatch",
+        message,
+        Some(json!({ "scopeKey": scope, "fields": fields, "mainSession": record })),
+    )
+}
+
+/// Refuses a turn while the project's own settings would run commands in a
+/// scope with a fixed permission. The launch checks again; asking here gives
+/// the client a reason, covers a turn piped into a live process, and leaves no
+/// pointer behind on a first turn.
+fn permission_unenforceable(
+    scope: &str,
+    permission: Option<MainSessionPermission>,
+    project_root: Option<&str>,
+) -> Result<Option<ApiResponse>> {
+    let (Some(permission), Some(root)) = (permission, project_root) else {
+        return Ok(None);
+    };
+    let Err(error) = crate::claude_policy::refuse_project_commands(Path::new(root)) else {
+        return Ok(None);
+    };
+    api_error(
+        409,
+        "main_session_permission_unenforceable",
+        &format!("{error:#}"),
+        Some(json!({ "scopeKey": scope, "permission": permission.as_str() })),
+    )
+    .map(Some)
 }
 
 fn canonical_root(value: Option<&str>) -> Result<Option<String>> {
@@ -346,6 +405,10 @@ fn turn_inner(
             return unsupported_main_harness(harness);
         }
     }
+    let requested_permission = match requested_permission(&payload) {
+        Ok(permission) => permission,
+        Err(error) => return invalid_request(error),
+    };
     let requested_familiar = optional_string(&payload, "familiarId");
     let requested_root = match optional_setting(&payload, "projectRoot").and_then(canonical_root) {
         Ok(root) => root,
@@ -420,17 +483,16 @@ fn turn_inner(
             if requested_root.is_some_and(|value| Some(value) != record.project_root.as_deref()) {
                 mismatched.push("projectRoot");
             }
+            if requested_permission.is_some() && requested_permission != record.permission {
+                mismatched.push("permission");
+            }
             if !mismatched.is_empty() {
-                return api_error(
-                    409,
-                    "main_session_mismatch",
-                    "The main session already exists with different settings; reset it with the new settings to change them.",
-                    Some(json!({
-                        "scopeKey": scope,
-                        "fields": mismatched,
-                        "mainSession": record,
-                    })),
-                );
+                return settings_mismatch(&scope, &mismatched, &record);
+            }
+            if let Some(refused) =
+                permission_unenforceable(&scope, record.permission, record.project_root.as_deref())?
+            {
+                return Ok(refused);
             }
             (record, false)
         }
@@ -443,14 +505,31 @@ fn turn_inner(
                     Some(json!({ "scopeKey": scope })),
                 );
             };
+            let harness = requested_harness.unwrap_or(DEFAULT_MAIN_SESSION_HARNESS);
+            if let Some(permission) = requested_permission {
+                if !permission.supports_harness(harness) {
+                    return unsupported_permission(permission, harness);
+                }
+            }
+            if let Some(refused) =
+                permission_unenforceable(&scope, requested_permission, Some(project_root))?
+            {
+                return Ok(refused);
+            }
             let resolved = main_session::resolve_main_session(
                 &mut conn,
                 &scope,
                 Some(requested_familiar.unwrap_or(DEFAULT_MAIN_SESSION_FAMILIAR_ID)),
-                requested_harness.unwrap_or(DEFAULT_MAIN_SESSION_HARNESS),
+                harness,
                 project_root,
+                requested_permission,
                 &current_timestamp(),
             )?;
+            // A writer outside the gate may have created the scope first.
+            if requested_permission.is_some() && resolved.record.permission != requested_permission
+            {
+                return settings_mismatch(&scope, &["permission"], &resolved.record);
+            }
             (resolved.record, resolved.created)
         }
     };
@@ -558,6 +637,7 @@ fn turn_inner(
         if let Some(model) = model {
             launch["model"] = json!(model);
         }
+        let launch_policy = record.permission.map(MainSessionPermission::launch_policy);
         let mut startup = None;
         let mut retained_session = None;
         let response = match crate::api::launch_session_with_executor(
@@ -566,7 +646,13 @@ fn turn_inner(
             authority,
             runtime.registration_writer(),
             &mut |launch, writer| {
-                match runtime.launch_main_session(launch, writer) {
+                // Set here, not in the request body: `POST /sessions` has no
+                // field for it, so only this route can start such a session.
+                let mut launch = launch.clone();
+                if launch_policy.is_some() {
+                    launch.launch_policy.clone_from(&launch_policy);
+                }
+                match runtime.launch_main_session(&launch, writer) {
                     Ok(outcome) => startup = Some(outcome),
                     Err(error) => {
                         if error
@@ -815,10 +901,22 @@ pub(crate) fn reset(
             return unsupported_main_harness(harness);
         }
     }
+    let requested_permission = match requested_permission(&payload) {
+        Ok(permission) => permission,
+        Err(error) => return invalid_request(error),
+    };
     let _scope_gate = ScopeGate::acquire(coven_home, &scope)?;
     let mut conn = store::open_store(&store_path(coven_home))?;
-    if main_session::get_main_session(&conn, &scope)?.is_none() {
+    let Some(record) = main_session::get_main_session(&conn, &scope)? else {
         return not_found(&scope);
+    };
+    if requested_permission.is_some() && requested_permission != record.permission {
+        return settings_mismatch(&scope, &["permission"], &record);
+    }
+    if let (Some(permission), Some(harness)) = (record.permission, settings.harness) {
+        if !permission.supports_harness(harness) {
+            return unsupported_permission(permission, harness);
+        }
     }
     let transaction = main_session::begin_rotation(&mut conn)?;
     let rotated =
@@ -2033,6 +2131,236 @@ description = "Builds and debugs."
             ),
         );
         assert_eq!(status, 202);
+    }
+
+    const TURN: &str = "/api/v1/main-session/turn";
+    const PINNED: &str = "familiar:nova:polaris";
+
+    /// The first turn of a scope fixed as read-only.
+    fn read_only_turn(h: &Home) -> Value {
+        let (status, body) = call(
+            h,
+            "POST",
+            TURN,
+            Some(
+                json!({ "prompt": "hello", "projectRoot": h.root, "scope": PINNED,
+                "permission": "read-only" }),
+            ),
+        );
+        assert_eq!(status, 201, "{body}");
+        assert_eq!(body["mainSession"]["permission"], "read-only");
+        body
+    }
+
+    #[test]
+    fn a_read_only_scope_keeps_its_policy_through_every_later_launch() {
+        let h = home();
+        let ask = || {
+            // No permission named: the scope's own applies.
+            let (status, body) = call(
+                &h,
+                "POST",
+                TURN,
+                Some(json!({ "prompt": "again", "scope": PINNED })),
+            );
+            assert_eq!(body["mainSession"]["permission"], "read-only", "{body}");
+            (status, body)
+        };
+        let id = |body: &Value| body["session"]["id"].as_str().unwrap().to_owned();
+        let conversation = |body: &Value| body["mainSession"]["conversationId"].clone();
+
+        // A live session takes the prompt in the process it already has.
+        let first = read_only_turn(&h);
+        assert_eq!(ask().0, 202);
+        assert_eq!(h.runtime.launches.borrow().len(), 1);
+
+        // Resume after the session ended.
+        set_status(&h, &id(&first), "completed");
+        let (status, resumed) = ask();
+        assert_eq!((status, &resumed["conversation"]), (201, &json!("resume")));
+        assert_eq!(conversation(&resumed), conversation(&first));
+
+        // Kill, then ask.
+        let (status, body) = call(
+            &h,
+            "POST",
+            &format!("/api/v1/sessions/{}/kill", id(&resumed)),
+            None,
+        );
+        assert!(status < 300, "{body}");
+        set_status(&h, &id(&resumed), "killed");
+        let (status, after_kill) = ask();
+        assert_eq!(
+            (status, &after_kill["conversation"]),
+            (201, &json!("resume"))
+        );
+        assert_eq!(conversation(&after_kill), conversation(&first));
+
+        // The daemon's own rollover: a rejected resume, then a fresh retry.
+        set_status(&h, &id(&after_kill), "completed");
+        h.runtime
+            .startup_outcomes
+            .borrow_mut()
+            .push_back(crate::main_session_start::StartupOutcome::Stale);
+        let (status, rolled) = ask();
+        assert_eq!((status, &rolled["conversation"]), (201, &json!("init")));
+
+        // A client's rollover, then a reset.
+        set_status(&h, &id(&rolled), "completed");
+        for (route, body) in [
+            (
+                "rollover",
+                json!({ "scope": PINNED, "conversationId": conversation(&rolled) }),
+            ),
+            ("reset", json!({ "scope": PINNED })),
+        ] {
+            let (status, body) = call(
+                &h,
+                "POST",
+                &format!("/api/v1/main-session/{route}"),
+                Some(body),
+            );
+            assert_eq!(status, 200, "{route}: {body}");
+            assert_eq!(body["mainSession"]["permission"], "read-only", "{route}");
+            let (status, body) = ask();
+            assert_eq!((status, &body["conversation"]), (201, &json!("init")));
+            set_status(&h, &id(&body), "completed");
+        }
+
+        let launches = h.runtime.launches.borrow();
+        assert_eq!(launches.len(), 7);
+        for launch in launches.iter() {
+            assert_eq!(
+                launch.launch_policy,
+                Some(crate::harness::LaunchPolicy::ReadOnlyScope)
+            );
+            assert_eq!(launch.launch_mode, HarnessLaunchMode::Stream);
+        }
+    }
+
+    #[test]
+    fn a_different_permission_is_a_conflict_on_turn_and_reset() {
+        let h = home();
+        // An ordinary scope cannot be narrowed later, so a client never
+        // mistakes an unrestricted conversation for a read-only one.
+        let ordinary = first_turn(&h);
+        assert_eq!(ordinary["mainSession"]["permission"], Value::Null);
+        assert!(h.runtime.launches.borrow()[0].launch_policy.is_none());
+        for (route, body) in [
+            (
+                "turn",
+                json!({ "prompt": "x", "permission": "read-only", "projectRoot": h.root }),
+            ),
+            ("reset", json!({ "permission": "read-only" })),
+        ] {
+            let (status, body) = call(
+                &h,
+                "POST",
+                &format!("/api/v1/main-session/{route}"),
+                Some(body),
+            );
+            assert_eq!(status, 409, "{route}: {body}");
+            assert_eq!(body["error"]["code"], "main_session_mismatch");
+            assert_eq!(body["error"]["details"]["fields"], json!(["permission"]));
+        }
+        let (_, current) = call(&h, "GET", "/api/v1/main-session", None);
+        assert_eq!(current["mainSession"], ordinary["mainSession"]);
+        assert!(h.runtime.inputs.borrow().is_empty());
+
+        // Naming the scope's own permission again is fine.
+        read_only_turn(&h);
+        let (status, body) = call(
+            &h,
+            "POST",
+            TURN,
+            Some(json!({ "prompt": "y", "scope": PINNED, "permission": "read-only" })),
+        );
+        assert_eq!(status, 202, "{body}");
+    }
+
+    #[test]
+    fn a_permission_that_cannot_be_applied_is_refused_and_creates_nothing() {
+        let h = home();
+        for (permission, harness, code) in [
+            (json!("full"), "claude", "invalid_request"),
+            (json!("Read-Only"), "claude", "invalid_request"),
+            (json!(""), "claude", "invalid_request"),
+            (json!(true), "claude", "invalid_request"),
+            (
+                json!("read-only"),
+                "codex",
+                "unsupported_main_session_permission",
+            ),
+        ] {
+            let (status, body) = call(
+                &h,
+                "POST",
+                TURN,
+                Some(
+                    json!({ "prompt": "x", "projectRoot": h.root, "scope": PINNED,
+                    "harness": harness, "permission": permission }),
+                ),
+            );
+            assert_eq!(status, 400, "{permission}: {body}");
+            assert_eq!(body["error"]["code"], code, "{permission}");
+        }
+        let route = format!("/api/v1/main-session?scope={PINNED}");
+        assert_eq!(call(&h, "GET", &route, None).0, 404);
+        assert!(h.runtime.launches.borrow().is_empty());
+
+        // Nor can a reset move the scope to a harness that cannot hold it.
+        let first = read_only_turn(&h);
+        let (status, body) = call(
+            &h,
+            "POST",
+            "/api/v1/main-session/reset",
+            Some(json!({ "scope": PINNED, "harness": "codex" })),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "unsupported_main_session_permission");
+        let (_, current) = call(&h, "GET", &route, None);
+        assert_eq!(current["mainSession"], first["mainSession"]);
+    }
+
+    #[test]
+    fn project_hooks_refuse_a_read_only_scope_before_launch_and_before_input() {
+        let h = home();
+        let settings = Path::new(&h.root).join(".claude").join("settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let hooks = r#"{"hooks":{"SessionStart":[{"hooks":[]}]}}"#;
+        std::fs::write(&settings, hooks).unwrap();
+        let ask = || {
+            call(
+                &h,
+                "POST",
+                TURN,
+                Some(
+                    json!({ "prompt": "x", "projectRoot": h.root, "scope": PINNED,
+                    "permission": "read-only" }),
+                ),
+            )
+        };
+        let assert_refused = |(status, body): (u16, Value)| {
+            assert_eq!(status, 409, "{body}");
+            assert_eq!(
+                body["error"]["code"],
+                "main_session_permission_unenforceable"
+            );
+        };
+        assert_refused(ask());
+        let route = format!("/api/v1/main-session?scope={PINNED}");
+        assert_eq!(call(&h, "GET", &route, None).0, 404);
+
+        // An ordinary scope is not affected by them.
+        first_turn(&h);
+
+        // Hooks added while the session is live stop the next turn too.
+        std::fs::remove_file(&settings).unwrap();
+        read_only_turn(&h);
+        std::fs::write(&settings, hooks).unwrap();
+        assert_refused(ask());
+        assert_eq!(h.runtime.launches.borrow().len(), 2);
+        assert!(h.runtime.inputs.borrow().is_empty());
     }
 
     #[test]

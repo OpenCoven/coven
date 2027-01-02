@@ -437,6 +437,7 @@ fn headless_claude_launch_carries_covens_permission_policy() -> anyhow::Result<(
 
     // A read-only launch gets the refusals without the allow list: Claude
     // Code applies allow rules in plan mode, and `touch` would write there.
+    // It also denies edits and MCP tools, which the workspace may allow.
     fixture.run(&["run", "claude", "--permission", "read-only", "prompt"])?;
     let argv = fixture.recorded()?;
     let read_only = policy.with_file_name("claude-settings-read-only.json");
@@ -449,7 +450,15 @@ fn headless_claude_launch_carries_covens_permission_policy() -> anyhow::Result<(
     assert_eq!(rules["permissions"]["allow"], serde_json::json!([]));
     assert_eq!(
         rules["permissions"]["deny"],
-        serde_json::json!(["Bash(rm:*)", "Bash(git push:*)", "Bash(git tag:*)"])
+        serde_json::json!([
+            "Bash(rm:*)",
+            "Bash(git push:*)",
+            "Bash(git tag:*)",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "mcp__*"
+        ])
     );
 
     for harness in ["codex", "copilot"] {

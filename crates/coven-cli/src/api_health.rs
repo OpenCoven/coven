@@ -72,6 +72,11 @@ pub struct HealthCapabilities {
     /// Whether `POST /dispatched-sessions` is accepted: owner-local IPC only.
     #[serde(default)]
     pub session_dispatch: bool,
+    /// Whether `POST /main-session/turn` accepts `permission: "read-only"` and
+    /// fixes it on the scope. An older daemon ignores the field and launches
+    /// without it, so a client must see this before it asks.
+    #[serde(default)]
+    pub main_session_read_only: bool,
     /// Whether the `afs.*` route family is served at all.
     pub afs: bool,
     /// Mount backend, or `false` when none is available. A client must branch
@@ -203,6 +208,8 @@ pub(crate) fn health_response_for_authority(
             session_launch_policy: authority.allows_session_launch_policy(),
             session_claude_write_scope: authority.allows_session_launch_policy(),
             session_dispatch: authority.allows_session_launch_policy(),
+            // It only narrows a launch, so every transport may ask for it.
+            main_session_read_only: true,
             afs: true,
             afs_mount: MountCapability::detect(),
             afs_commit: true,
@@ -393,6 +400,7 @@ mod tests {
         capabilities.remove("afsCommitDryRun");
         capabilities.remove("afsCommitReceipt");
         capabilities.remove("sessionLaunchPolicy");
+        capabilities.remove("mainSessionReadOnly");
         capabilities.remove("executionBindingContracts");
         capabilities.remove("requestAdoptionContracts");
         capabilities.remove("sessionPolicyContracts");
@@ -402,6 +410,7 @@ mod tests {
         assert!(!decoded.capabilities.afs_commit_dry_run);
         assert!(!decoded.capabilities.afs_commit_receipt);
         assert!(!decoded.capabilities.session_launch_policy);
+        assert!(!decoded.capabilities.main_session_read_only);
         assert!(decoded.capabilities.execution_binding_contracts.is_empty());
         assert!(decoded.capabilities.request_adoption_contracts.is_empty());
         assert!(decoded.capabilities.session_policy_contracts.is_empty());

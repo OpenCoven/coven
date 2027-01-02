@@ -33,6 +33,17 @@ applies allow rules in plan mode as well, so with the list in place `touch` or
 `cp` would write a file in a read-only turn. Coven derives the read-only file
 from the policy file, so the two cannot drift apart.
 
+The workspace's own allow rules load in a read-only launch too, and may allow
+edits or an MCP tool that writes. The read-only file therefore also refuses
+`Edit`, `Write`, `NotebookEdit` and `mcp__*`: a deny beats an allow from any
+source. Two things stop working in such a launch: Claude Code cannot save a
+plan file, and MCP tools that only read are refused with the rest, because
+write tools cannot be told apart reliably.
+
+The shell stays, so `git show`, `gh pr view` and similar review commands work.
+**An ordinary read-only launch is therefore not containment:** a shell command
+can still write files.
+
 A headless session has nobody to answer a prompt, so "refused" is final for
 that turn. Under full access everything else runs. The allow list matters in
 the other modes.
@@ -40,6 +51,32 @@ the other modes.
 The refusals are a guardrail, not a security boundary: a shell command can
 delete a file without calling `rm`. Use `--write-scope` when writes must be
 confined.
+
+## Read-only main-session scopes
+
+A main-session scope whose first turn set `permission: "read-only"` (see the
+[API contract](API-CONTRACT.md#read-only-scopes)) is stricter than
+`--permission read-only`. Its launches get `claude-settings-read-only-scope.json`,
+which holds the read-only refusals and also refuses:
+
+| Refused | Why |
+|---|---|
+| `Bash`, `PowerShell`, `Monitor` | They run commands. |
+| `Agent`, `Workflow` | Whether a subagent inherits the refusals is not documented. |
+| `WebFetch`, `WebSearch` | They could carry workspace text out if a file holds injected instructions. |
+| `CronCreate`, `RemoteTrigger`, `SendMessage`, `PushNotification` | They act outside the session. |
+
+A list of refusals misses tools that do not exist yet, so the launch also
+passes `--tools Read,Glob,Grep` and `--strict-mcp-config`, and leaves out the
+operator's `--mcp-config`.
+
+Hooks and helper commands are not subject to permission rules. The file sets
+`disableAllHooks` and `disableSkillShellExecution`, and Coven also refuses to
+start such a scope while the project's checked-in settings define hooks, enable
+a plugin, or name a helper command.
+
+What it does not do: `Read` is not confined to the workspace, and
+administrator-managed settings, including managed hooks, still apply.
 
 ## What is covered
 
@@ -93,7 +130,8 @@ or update writes it to `<COVEN_HOME>/policy/claude-settings.json`, and its
 read-only form to `claude-settings-read-only.json` beside it, and prints one
 line on stderr for each. Later launches compare the files with the compiled-in
 content and leave them alone when they match, so an edited or outdated copy is
-replaced.
+replaced. The first launch of a read-only main-session scope adds
+`claude-settings-read-only-scope.json` in the same way.
 
 A run with `--fast-mode` uses a copy of whichever file applies, with
 `"fastMode": true` added and every rule the same: `claude-settings-fast.json` or
@@ -112,13 +150,16 @@ To change the policy, edit the file in this repository and release Coven.
   and that settings file from the same source, and an empty source list drops
   the instructions too. The workspace file can add deny rules and hooks. It
   cannot undo a policy deny, and its allow rules add nothing under full access.
+  A read-only main-session scope refuses to start if that file has hooks.
 - **Administrator-managed settings.** They rank above `--settings`, and Coven
   respects them.
 
 What a covered launch no longer loads: the operator's hooks, plugins and
 permission rules from `~/.claude/settings.json`, and anything in a workspace's
 `settings.local.json`. MCP servers that a plugin provides go with the plugin.
-MCP servers in the operator's Claude config file and account connectors stay.
+MCP servers in the operator's Claude config file and account connectors stay,
+except that a read-only launch refuses their tools and a read-only main-session
+scope does not load them.
 
 Claude Code's own config directory is not moved. `CLAUDE_CONFIG_DIR` relocates
 sign-in and session history as well as settings, so changing it would sign the

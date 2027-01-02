@@ -4722,6 +4722,80 @@ fn an_enforced_permission_builds_each_bundled_adapters_own_sandbox_arguments() -
 }
 
 #[test]
+fn a_read_only_scope_offers_claude_only_the_read_tools() -> anyhow::Result<()> {
+    let mut specs = built_in_harness_specs();
+    let policy = LaunchPolicy::ReadOnlyScope;
+    let options = HarnessLaunchOptions {
+        launch_policy: Some(&policy),
+        ..Default::default()
+    };
+    // `enforced_args` turns the bypass opt-in on; it must not reach the argv.
+    let args = enforced_args(&specs, "claude", HarnessLaunchMode::Stream, options)?;
+    let expected = |run: &[&str]| run.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+    assert!(
+        contains_run(
+            &args,
+            &expected(&["--tools", "Read,Glob,Grep", "--strict-mcp-config"])
+        ),
+        "{args:?}"
+    );
+    assert!(
+        contains_run(&args, &expected(&["--permission-mode", "plan"])),
+        "{args:?}"
+    );
+    for once in ["--permission-mode", "--tools"] {
+        assert_eq!(args.iter().filter(|arg| *arg == once).count(), 1);
+    }
+    assert!(!args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+
+    // A dispatch's enforced read-only keeps its tools.
+    let dispatched = LaunchPolicy::EnforcedPermission(Permission::ReadOnly);
+    let dispatched = HarnessLaunchOptions {
+        launch_policy: Some(&dispatched),
+        ..Default::default()
+    };
+    let args = enforced_args(&specs, "claude", HarnessLaunchMode::Stream, dispatched)?;
+    assert!(!args.iter().any(|arg| arg == "--tools"), "{args:?}");
+
+    // Every other harness, mode and combination is refused.
+    let ids: Vec<String> = specs.iter().map(|spec| spec.id.clone()).collect();
+    for id in ids.iter().filter(|id| *id != "claude") {
+        assert!(
+            enforced_args(&specs, id, HarnessLaunchMode::Stream, options).is_err(),
+            "{id}"
+        );
+    }
+    for mode in [
+        HarnessLaunchMode::Interactive,
+        HarnessLaunchMode::NonInteractive,
+    ] {
+        assert!(enforced_args(&specs, "claude", mode, options).is_err());
+    }
+    let add_dirs = ["/tmp".to_string()];
+    for combined in [
+        HarnessLaunchOptions {
+            permission: Some(Permission::Full),
+            ..options
+        },
+        HarnessLaunchOptions {
+            add_dirs: &add_dirs,
+            ..options
+        },
+    ] {
+        assert!(enforced_args(&specs, "claude", HarnessLaunchMode::Stream, combined).is_err());
+    }
+    // An installed adapter that calls itself `claude` is not the one these
+    // arguments were checked against.
+    specs
+        .iter_mut()
+        .find(|spec| spec.id == "claude")
+        .expect("claude is bundled")
+        .source = "manifest".into();
+    assert!(enforced_args(&specs, "claude", HarnessLaunchMode::Stream, options).is_err());
+    Ok(())
+}
+
+#[test]
 fn an_enforced_permission_fails_where_the_harness_cannot_apply_it() {
     let mut specs = built_in_harness_specs();
     let codex = specs

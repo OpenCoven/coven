@@ -584,7 +584,7 @@ fn build_harness_command_with_conversation_inner(
         &mut args,
         cfg!(windows) || force_codex_stdin,
     );
-    let (program, args) = qualify_scoped_write_command(cwd, options, program, args)?;
+    let (program, args) = qualify_policy_command(cwd, options, program, args)?;
     let policy = crate::claude_policy::for_launch(harness_id, mode, options)?;
     let args = policy.prepend_args(harness_id, mode, &program, args);
     let (program, mut env_overrides) = prepare_harness_program(harness_id, mode, program)?;
@@ -3691,7 +3691,7 @@ fn codex_event_error_message(event: &serde_json::Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn qualify_scoped_write_command(
+fn qualify_policy_command(
     cwd: &Path,
     options: crate::harness::HarnessLaunchOptions<'_>,
     program: String,
@@ -3704,6 +3704,9 @@ fn qualify_scoped_write_command(
         );
         crate::claude_write_scope::validate_native_environment()?;
         crate::claude_write_scope::verify_native_profile(&program)?;
+    }
+    if let Some(crate::harness::LaunchPolicy::ReadOnlyScope) = options.launch_policy {
+        crate::claude_policy::refuse_project_commands(cwd)?;
     }
     Ok((program, args))
 }
@@ -3734,7 +3737,7 @@ pub fn build_stream_harness_command_with_conversation(
         &program,
         args,
     );
-    let (program, args) = qualify_scoped_write_command(cwd, options, program, args)?;
+    let (program, args) = qualify_policy_command(cwd, options, program, args)?;
     let mode = crate::harness::HarnessLaunchMode::Stream;
     let policy = crate::claude_policy::for_launch(harness_id, mode, options)?;
     let args = policy.prepend_args(harness_id, mode, &program, args);

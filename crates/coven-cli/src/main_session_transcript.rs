@@ -320,6 +320,7 @@ mod tests {
                 None,
                 harness,
                 "/tmp/project",
+                None,
                 NOW,
             )
             .unwrap()
