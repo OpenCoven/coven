@@ -326,6 +326,7 @@ mod tests {
                 None,
                 "claude",
                 "/tmp/project",
+                None,
                 NOW,
             )
             .unwrap()

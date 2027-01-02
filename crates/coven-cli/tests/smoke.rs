@@ -555,6 +555,149 @@ fi
     Ok(())
 }
 
+/// A scope fixed as read-only, through the real daemon and a fake `claude`.
+///
+/// The fake builds its init event from the flags it was given, the way Claude
+/// Code documents them: `--tools` closes the tool list, and
+/// `--strict-mcp-config` leaves only the servers `--mcp-config` names. So this
+/// proves what Coven asks for, not that Claude Code obeys it.
+#[test]
+fn a_read_only_main_session_starts_claude_with_three_tools_and_no_connectors() -> anyhow::Result<()>
+{
+    const NATIVE: &str = "0d6f0c1e-6a0b-4a53-9c55-0f3f6f7a1b2c";
+    const TURN: &str = "/api/v1/main-session/turn";
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (home, path) = reply_attribution_fixture(&root, NATIVE)?;
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo 'fixture 1.0.0'; exit 0; fi
+out="$(dirname "$0")/.."
+printf '%s\n' "$@" > "$out/argv"
+tools=Bash,Edit,Glob,Grep,Read,Write
+servers=connector
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tools) tools="$2"; shift ;;
+    --strict-mcp-config) servers= ;;
+    --mcp-config) servers=operator; shift ;;
+    --settings) cp "$2" "$out/settings.json"; shift ;;
+  esac
+  shift
+done
+IFS= read -r prompt || exit 1
+printf '{{"type":"system","subtype":"init","session_id":"{NATIVE}","tools":"%s","mcp_servers":"%s"}}\n' "$tools" "$servers" > "$out/init"
+cat "$out/init"
+while IFS= read -r prompt; do :; done
+"#
+    );
+    fs::write(root.join("bin").join("claude"), script)?;
+    let project = root.join("project");
+    // Allow rules a workspace may carry. Coven's denies must outrank them.
+    let project_settings = project.join(".claude").join("settings.json");
+    fs::create_dir(project_settings.parent().context("settings folder")?)?;
+    fs::write(
+        &project_settings,
+        r#"{"permissions":{"allow":["Edit","mcp__sanity__patch_documents"]}}"#,
+    )?;
+    let coven = coven_bin();
+    let _guard = DaemonGuard {
+        coven: coven.clone(),
+        coven_home: home.clone(),
+        path: path.clone(),
+    };
+    assert_success(
+        "read-only daemon start",
+        &run_coven(&coven, &home, &path, &["daemon", "start"])?,
+    );
+    wait_for_daemon_identity(&home)?;
+    let (_, health) = json_request(&home, "GET", "/api/v1/health", None)?;
+    assert_eq!(health["capabilities"]["mainSessionReadOnly"], true);
+
+    let assert_launch = |resumed: bool| -> anyhow::Result<()> {
+        let init: Value = serde_json::from_str(&fs::read_to_string(root.join("init"))?)?;
+        assert_eq!(init["tools"], "Read,Glob,Grep");
+        assert_eq!(init["mcp_servers"], "");
+        let argv = fs::read_to_string(root.join("argv"))?;
+        let argv: Vec<_> = argv.lines().collect();
+        assert!(!argv.contains(&"--mcp-config"), "{argv:?}");
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair == ["--permission-mode", "plan"]),
+            "{argv:?}"
+        );
+        assert_eq!(argv.contains(&"--resume"), resumed, "{argv:?}");
+        let settings: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("settings.json"))?)?;
+        let deny = settings["permissions"]["deny"].as_array().context("deny")?;
+        for tool in ["Edit", "Write", "NotebookEdit", "mcp__*", "Bash", "Agent"] {
+            assert!(deny.contains(&json!(tool)), "{tool}: {deny:?}");
+        }
+        assert_eq!(settings["disableAllHooks"], true);
+        for file in ["init", "argv", "settings.json"] {
+            fs::remove_file(root.join(file))?;
+        }
+        Ok(())
+    };
+
+    let scope = "familiar:nova:polaris";
+    let (status, first) = json_request(
+        &home,
+        "POST",
+        TURN,
+        Some(
+            &json!({ "prompt": "what is due?", "projectRoot": project, "scope": scope,
+            "permission": "read-only" }),
+        ),
+    )?;
+    assert_eq!(status, 201, "{first}");
+    assert_launch(false)?;
+
+    // Stop is a kill; the next question resumes, still read-only.
+    let session = first["session"]["id"].as_str().context("session id")?;
+    let (status, killed) = json_request(
+        &home,
+        "POST",
+        &format!("/api/v1/sessions/{session}/kill"),
+        None,
+    )?;
+    assert!(status < 300, "{killed}");
+    wait_until("the killed session to stop", || {
+        let (_, session) =
+            json_request(&home, "GET", &format!("/api/v1/sessions/{session}"), None)?;
+        Ok(session["status"] != "running")
+    })?;
+    let again = json!({ "prompt": "and tomorrow?", "scope": scope });
+    let (status, second) = json_request(&home, "POST", TURN, Some(&again))?;
+    assert_eq!(status, 201, "{second}");
+    assert_eq!(second["conversation"], "resume");
+    assert_launch(true)?;
+
+    // And after a daemon restart, with nothing but the stored scope to go on.
+    assert_success(
+        "read-only daemon restart",
+        &run_coven(&coven, &home, &path, &["daemon", "restart"])?,
+    );
+    wait_for_daemon_identity(&home)?;
+    let (status, third) = json_request(&home, "POST", TURN, Some(&again))?;
+    assert_eq!(status, 201, "{third}");
+    assert_eq!(third["mainSession"]["permission"], "read-only");
+    assert_launch(true)?;
+
+    fs::write(&project_settings, r#"{"hooks":{"Stop":[{"hooks":[]}]}}"#)?;
+    let (status, refused) = json_request(&home, "POST", TURN, Some(&again))?;
+    assert_eq!(status, 409, "{refused}");
+    assert_eq!(
+        refused["error"]["code"],
+        "main_session_permission_unenforceable"
+    );
+    assert_success(
+        "read-only daemon stop",
+        &run_coven(&coven, &home, &path, &["daemon", "stop"])?,
+    );
+    Ok(())
+}
+
 /// A home with one familiar and a fake `claude` that answers every launch
 /// with the same native conversation id and one line of reply text.
 fn reply_attribution_fixture(root: &Path, native: &str) -> anyhow::Result<(PathBuf, OsString)> {

@@ -578,6 +578,11 @@ fn compacted(
             "the summary had no {FACTS_OPEN} section; no daily note was written"
         )),
         Some(facts) if facts.is_empty() => Flush::Empty,
+        // The daemon would be writing the model's words into the workspace on
+        // behalf of a session that may not write there itself.
+        Some(_) if record.permission.is_some() => {
+            Flush::Failed("a read-only main session writes no daily note".to_owned())
+        }
         Some(facts) => match record.familiar_id.as_deref() {
             None => Flush::Failed("the main session has no familiar".to_owned()),
             Some(familiar) => {
@@ -1242,6 +1247,21 @@ mod tests {
             "{note}"
         );
         assert!(note.ends_with("- one fact\n"));
+    }
+
+    #[test]
+    fn a_read_only_scope_compacts_without_writing_a_note() {
+        let f = Fixture::new();
+        f.conn()
+            .execute("UPDATE main_sessions SET permission = 'read-only'", [])
+            .unwrap();
+        let event = f.compact_with("Summary.\n<durable-facts>\n- one fact\n</durable-facts>");
+        assert_eq!(f.rows()[0].0, "compacted");
+        assert_eq!(
+            event["flush"],
+            json!({ "state": "failed", "reason": "a read-only main session writes no daily note" })
+        );
+        assert!(!f.workspace().join("memory").exists());
     }
 
     #[test]

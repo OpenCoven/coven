@@ -273,6 +273,7 @@ The reusable Rust client exposes `DaemonEndpoint::discover_until` and `DaemonCli
     "sessionLaunchPolicy": true,
     "sessionClaudeWriteScope": true,
     "sessionDispatch": true,
+    "mainSessionReadOnly": true,
     "afs": true,
     "afsMount": false,
     "afsCommit": true,
@@ -334,9 +335,9 @@ durability.
 
 ### Capability fields
 
-The health example contains all 25 common capability fields.
+The health example contains all 26 common capability fields.
 
-Windows adds the optional 26th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 25 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
+Windows adds the optional 27th capability field, `lifecycleShutdown: "observed-workers-v1"`, alongside these 26 common fields. Older Windows daemons and non-Windows daemons omit it. Unknown values or types fail closed and do not permit legacy termination.
 
 | Field             | Type    | Description                                                       |
 |-------------------|---------|-------------------------------------------------------------------|
@@ -353,6 +354,7 @@ Windows adds the optional 26th capability field, `lifecycleShutdown: "observed-w
 | `sessionLaunchPolicy` | boolean | Owner-gated local IPC accepts the exact unattended Codex launch policy. Always `false` over TCP. |
 | `sessionClaudeWriteScope` | boolean | Owner-local IPC accepts the separate Claude `writeScope` v1 shape. Always `false` over TCP. This advertises parsing, not a qualified local executable or a grant. |
 | `sessionDispatch` | boolean | Owner-local IPC accepts `POST /api/v1/dispatched-sessions`. Always `false` over TCP. This advertises the route, not that a harness can enforce a requested permission. |
+| `mainSessionReadOnly` | boolean | `POST /api/v1/main-session/turn` accepts `permission: "read-only"` and fixes it on the scope. `true` on every transport. Older daemons ignore the field and launch without it, so a client must see `true` before it sends one. See [Read-only scopes](#read-only-scopes). |
 | `sessionPolicyContracts` | string array | Refusal-only admission contracts. Currently `["coven.session-policy.v1"]` over owner-local IPC and `[]` over TCP. Missing on older daemons; absence means unavailable. This is not a supported enforcement profile, identity proof, or grant. |
 | `afs` | boolean | The AFS route family is available. |
 | `afsMount` | string or `false` | Active mount backend, or `false` when mount-backed access is unavailable. |
@@ -474,7 +476,9 @@ API errors use the following stable envelope. Clients must branch on `error.code
 | `input_coordination_failed` | 500 | Runtime input coordination failed after adoption. Details are the marker-only adopted postcommit shape. |
 | `event_persistence_failed` | 500 | The adopted input event could not be persisted after adoption. Details are the marker-only adopted postcommit shape. |
 | `main_session_not_found` | 404 | No main-session pointer exists for the requested scope; send a first turn with `projectRoot`. |
-| `main_session_mismatch` | 409 | A turn named a `harness`, `familiarId`, or `projectRoot` that differs from the existing pointer. `details.fields` lists them; reset to change them. |
+| `main_session_mismatch` | 409 | A turn named a `harness`, `familiarId`, `projectRoot`, or `permission` that differs from the existing pointer, or a reset named a different `permission`. `details.fields` lists them. Reset to change them, except `permission`, which is fixed: use another scope. |
+| `unsupported_main_session_permission` | 400 | A read-only scope was asked to run on a harness other than Claude. `details.permission` and `details.harness` echo the request. Nothing was created or changed. |
+| `main_session_permission_unenforceable` | 409 | The project settings of a read-only scope define hooks, plugins, or helper commands, or cannot be read. The message names the file. Nothing was delivered or started. |
 | `main_session_project_root_missing` | 409 | The pointer predates project roots and cannot relaunch; reset it with `projectRoot`. |
 | `dispatch_permission_unsupported` | 400 | A dispatch named an unknown permission, one its harness cannot enforce, or `read-only` for an interactive launch. `details.harness`, `details.permission` and `details.launchMode` echo the request. Nothing was reserved or started. |
 | `project_root_reserved` | 409 | The canonical project root conflicts with a root a dispatch holds, or, for a dispatch, with any active session. `details.sessionId` names the holder; `details.requestId` is present when the holder was dispatched. Returned by the dispatch route and by every route that starts a session. Nothing was reserved or started. |
@@ -1701,7 +1705,8 @@ unrestricted instead.
 `read-only` is the harness's own read-only mode, the same one
 `coven run --permission read-only` selects (Claude plan mode, the Codex
 read-only sandbox). It is not the `workspace-readonly-no-network.v1` profile and
-it is not OS-verified containment.
+it is not OS-verified containment. On Claude it also denies file edits and MCP
+tools, but the shell stays available, and a shell command can write files.
 
 ### Root reservation
 
@@ -2219,7 +2224,9 @@ decides init-versus-resume; clients only send prompts.
 
 The pointer is created by the first turn and keeps its harness, familiar, and
 project root for its lifetime. A turn that names different values is a
-`409 main_session_mismatch`, never a silent switch: reset to change them.
+`409 main_session_mismatch`, never a silent switch: reset to change them. A
+scope can also carry a [fixed permission](#read-only-scopes), which not even a
+reset changes.
 
 ### `GET /api/v1/main-session[?scope=…]`
 
@@ -2234,7 +2241,8 @@ project root for its lifetime. A turn that names different values is a
     "currentSessionId": "a91c…",
     "resetCount": 0,
     "createdAt": "2026-09-29T14:00:00.000000000Z",
-    "updatedAt": "2026-09-29T14:05:00.000000000Z"
+    "updatedAt": "2026-09-29T14:05:00.000000000Z",
+    "permission": null
   },
   "currentSession": { "id": "a91c…", "status": "running", "…": "session record" },
   "hasHistory": true,
@@ -2256,7 +2264,9 @@ project root for its lifetime. A turn that names different values is a
 first launch, after a reset or rollover, or once the row was deleted).
 `hasHistory` is whether any session row has ever carried the current
 conversation id, which is what the next turn uses to pick `init` or `resume`.
-`404 main_session_not_found` before the first turn.
+`404 main_session_not_found` before the first turn. `mainSession.permission`
+is `"read-only"` for a [read-only scope](#read-only-scopes) and `null` for
+every other one.
 
 `transcript` measures the current conversation over the same sessions as the
 event stream, from events the daemon already stores (coven#1181):
@@ -2407,6 +2417,42 @@ outside the daemon), the turn stops the session it just launched and answers
 `409 main_session_changed` with `stoppedSessionId` and the current
 `mainSession`; retry the turn. `GET` takes no lock.
 
+#### Read-only scopes
+
+A first turn may carry `"permission": "read-only"`. The permission is then
+fixed for the scope. Every later launch of it runs under the same policy: a
+resume, the turn after a kill, a rollover, a reset, a reply continuation. Later
+turns may omit the field. Clients must observe
+`capabilities.mainSessionReadOnly === true` first, because an older daemon
+ignores the field and launches without it.
+
+- `read-only` is the only value; any other is `400 invalid_request`. Omit the
+  field for an ordinary scope.
+- A turn or reset that names `read-only` on an ordinary scope is
+  `409 main_session_mismatch` with `permission` in `details.fields`. Nothing
+  changes an existing scope's permission, so use a separate scope, such as
+  `familiar:nova:reader`.
+- Only the bundled Claude adapter is supported. Another harness, on the first
+  turn or in a reset, is `400 unsupported_main_session_permission`.
+
+The launch uses Claude plan mode with `--tools Read,Glob,Grep`,
+`--strict-mcp-config`, no operator `--mcp-config`, and its own settings file,
+which denies edits, the shell, subagents, web access and MCP tools and turns
+hooks off. See the
+[Claude Code permission policy](CLAUDE-PERMISSIONS.md#read-only-main-session-scopes).
+
+Hooks run commands without asking any permission rule, so a turn is refused
+with `409 main_session_permission_unenforceable` while the project's
+`.claude/settings.json`, or one in a parent directory up to the repository
+root, defines hooks, enables a plugin, names a helper command such as
+`apiKeyHelper`, or cannot be read. This is checked before every turn, including
+one for a live session, and a refused first turn creates nothing.
+
+This is enforced by Claude Code, not by the operating system. `Read` is not
+confined to the project root, and administrator-managed settings and hooks
+still apply. [Compaction](#compaction) of a read-only scope writes no daily
+note.
+
 ### `POST /api/v1/main-session/reset`
 
 Body optional: `{ "scope": "…", "reason": "…", "harness": "…",
@@ -2418,7 +2464,8 @@ the reason, and archives it.
 
 `harness`, `familiarId`, and `projectRoot` are optional replacements, applied
 in the same store transaction as the rotation; an omitted field keeps its
-current value. Reset is the only way to change them, which is what the turn
+current value. `permission` is not among them: a reset keeps it, and one that
+names a different value is `409 main_session_mismatch`. Reset is the only way to change the others, which is what the turn
 route's `409 main_session_mismatch` and `409 main_session_project_root_missing`
 ask for. A non-null replacement must be a non-empty string, otherwise reset
 returns `400 invalid_request` without rotating. The replacement harness must
@@ -2442,7 +2489,7 @@ changes, and the caller should simply retry its turn. This keeps a late or
 duplicate report from rotating away a fresh conversation that works.
 
 Otherwise the response is the same as reset's (rollover never changes the
-harness, familiar, or project root), for recovery from a conversation id the
+harness, familiar, project root, or permission), for recovery from a conversation id the
 harness no longer recognises: the same rotation, event kind
 `main_session.rollover` (default reason `stale-conversation`), archive of the
 previous row, **no** kill and **no** `resetCount` increment. This explicit route

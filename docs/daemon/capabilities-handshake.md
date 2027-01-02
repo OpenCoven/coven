@@ -42,3 +42,5 @@ Origin pass their separate loopback/allowlist checks.
 See [Daemon overview](/daemon/index) and [API contract](/reference/api-contract).
 
 Claude scoped-write clients independently require `capabilities.sessionClaudeWriteScope === true` before sending `writeScope`; absence is unsupported. This owner-local parsing capability does not establish a qualified platform/executable or grant authority. The separate [scoped-write contract](../API-CONTRACT.md#claude-scoped-writes-v1) preserves Full and Codex `launchPolicy` semantics.
+
+Clients that need a read-only main session independently require `capabilities.mainSessionReadOnly === true` before sending `permission` to `POST /api/v1/main-session/turn`. An older daemon ignores the field and launches without it, so absence means the client must not ask. See [Read-only scopes](../API-CONTRACT.md#read-only-scopes).

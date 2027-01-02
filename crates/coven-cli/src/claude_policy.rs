@@ -10,7 +10,14 @@
 //!   when its content differs.
 //! - A read-only launch gets the same refusals without the allow list, from
 //!   a second file. Claude Code applies allow rules in plan mode too, so the
-//!   approved commands would otherwise write files in a read-only turn.
+//!   approved commands would otherwise write files in a read-only turn. The
+//!   workspace's own allow rules still load, so that file also denies the
+//!   edit tools and every MCP tool: a deny beats an allow from any source.
+//!   The shell stays, because review work runs `git` and `gh`.
+//! - A main-session scope fixed as read-only gets a third file. It also denies
+//!   the shell and every tool that acts outside the session, and turns hooks
+//!   off. That launch names no MCP config, and is refused while the project
+//!   configures commands of its own ([`refuse_project_commands`]).
 //! - A launch that asks for fast mode gets a copy of whichever file applies,
 //!   with `fastMode` added (#2324). Claude Code takes one `--settings`, and
 //!   the copy keeps the file other launches read as it is.
@@ -51,6 +58,36 @@ const POLICY: &str = include_str!("../policy/claude-settings.json");
 const POLICY_DIR: &str = "policy";
 const POLICY_FILE: &str = "claude-settings.json";
 const READ_ONLY_POLICY_FILE: &str = "claude-settings-read-only.json";
+const READ_ONLY_SCOPE_POLICY_FILE: &str = "claude-settings-read-only-scope.json";
+/// Refused in every read-only launch, on top of the policy's own refusals.
+/// MCP write tools cannot be listed reliably, so all MCP tools are named.
+const READ_ONLY_DENY: &[&str] = &["Edit", "Write", "NotebookEdit", "mcp__*"];
+/// Refused as well in a read-only main-session scope: tools that run
+/// commands, start other agents, reach the network or act outside the session.
+const READ_ONLY_SCOPE_DENY: &[&str] = &[
+    "Bash",
+    "PowerShell",
+    "Monitor",
+    "Agent",
+    "Workflow",
+    "WebFetch",
+    "WebSearch",
+    "CronCreate",
+    "RemoteTrigger",
+    "SendMessage",
+    "PushNotification",
+];
+/// Project settings, besides hooks and plugins, that name a command Claude
+/// Code runs itself. No permission rule applies to those commands.
+const COMMAND_SETTINGS: &[&str] = &[
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "proxyAuthHelper",
+    "statusLine",
+];
 const FAST_POLICY_FILE: &str = "claude-settings-fast.json";
 const READ_ONLY_FAST_POLICY_FILE: &str = "claude-settings-read-only-fast.json";
 /// The settings key that turns on Claude Code's fast mode.
@@ -173,14 +210,22 @@ fn additions(
         .and_then(Path::to_str);
     Ok(match target {
         Target::Claude => {
+            let read_only_scope =
+                matches!(options.launch_policy, Some(LaunchPolicy::ReadOnlyScope));
+            anyhow::ensure!(
+                !(read_only_scope && options.fast_mode),
+                "a read-only main session has no fast-mode policy"
+            );
             let mut args = Vec::new();
-            if let Some(file) = mcp_config {
+            if let Some(file) = mcp_config.filter(|_| !read_only_scope) {
                 args.extend(["--mcp-config".to_owned(), file.to_owned()]);
             }
             // Coven passes this harness its permission mode itself, so the
             // file that matches it is known here.
             let read_only = options.effective_permission() == Some(Permission::ReadOnly);
-            let settings = if options.fast_mode {
+            let settings = if read_only_scope {
+                utf8(&materialize_read_only_scope(coven_home)?)?
+            } else if options.fast_mode {
                 utf8(&materialize_fast(coven_home, read_only)?)?
             } else if read_only {
                 read_only_settings
@@ -232,16 +277,106 @@ fn engine_policy(
     })
 }
 
-/// The policy for a read-only launch: the same refusals and no allow list.
-/// Derived from `POLICY`, so the two cannot drift apart.
+/// The policy for a read-only launch: the same refusals plus
+/// [`READ_ONLY_DENY`], and no allow list. Derived from `POLICY`, so the two
+/// cannot drift apart.
 fn read_only_policy() -> &'static str {
     static READ_ONLY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     READ_ONLY.get_or_init(|| {
         let mut policy: Value =
             serde_json::from_str(POLICY).expect("the compiled-in policy is JSON");
         policy["permissions"]["allow"] = json!([]);
+        deny(&mut policy, READ_ONLY_DENY);
         format!("{policy:#}\n")
     })
+}
+
+/// The policy for a read-only main-session scope: the read-only policy plus
+/// [`READ_ONLY_SCOPE_DENY`], with hooks and the inline shell of skills and
+/// commands turned off.
+fn read_only_scope_policy() -> String {
+    let mut policy: Value =
+        serde_json::from_str(read_only_policy()).expect("the read-only policy is JSON");
+    deny(&mut policy, READ_ONLY_SCOPE_DENY);
+    policy["disableAllHooks"] = json!(true);
+    policy["disableSkillShellExecution"] = json!(true);
+    format!("{policy:#}\n")
+}
+
+fn deny(policy: &mut Value, tools: &[&str]) {
+    policy["permissions"]["deny"]
+        .as_array_mut()
+        .expect("the compiled-in policy has a deny list")
+        .extend(tools.iter().map(|tool| json!(tool)));
+}
+
+/// Refuses a read-only scope whose project settings would run a command: a
+/// hook, a plugin (which can carry hooks) or a helper command. Permission
+/// rules do not govern those. The scope's settings turn hooks off as well, but
+/// Coven does not rely on that alone.
+///
+/// Claude Code's project settings are `.claude/settings.json`. The project
+/// directory and its parents up to the repository root are all checked, and a
+/// file that cannot be read or parsed refuses too.
+pub(crate) fn refuse_project_commands(project: &Path) -> Result<()> {
+    let repository = project
+        .ancestors()
+        .find(|directory| directory.join(".git").exists())
+        .unwrap_or(project);
+    for directory in project.ancestors() {
+        let file = directory.join(".claude").join("settings.json");
+        match fs::read(&file) {
+            Ok(bytes) => {
+                let settings: Value = serde_json::from_slice(&bytes).with_context(|| {
+                    format!(
+                        "a read-only main session cannot check {}: it is not valid JSON",
+                        file.display()
+                    )
+                })?;
+                if let Some(key) = command_setting(&settings) {
+                    anyhow::bail!(
+                        "a read-only main session cannot start while {} sets `{key}`, which can run commands",
+                        file.display()
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("a read-only main session cannot check {}", file.display())
+                })
+            }
+        }
+        if directory == repository {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The first setting in `settings` that can make Claude Code run a command.
+fn command_setting(settings: &Value) -> Option<&'static str> {
+    let set = |key: &str| {
+        settings.get(key).is_some_and(|value| match value {
+            Value::Null => false,
+            Value::Object(entries) => !entries.is_empty(),
+            _ => true,
+        })
+    };
+    if set("hooks") {
+        return Some("hooks");
+    }
+    let plugins = settings
+        .get("enabledPlugins")
+        .is_some_and(|value| match value {
+            Value::Null => false,
+            Value::Object(plugins) => plugins.values().any(|enabled| enabled != &json!(false)),
+            _ => true,
+        });
+    if plugins {
+        return Some("enabledPlugins");
+    }
+    COMMAND_SETTINGS.iter().copied().find(|key| set(key))
 }
 
 /// Where the two policy files are once written.
@@ -262,6 +397,16 @@ fn materialize(coven_home: &Path) -> Result<PolicyFiles> {
             read_only_policy(),
         )?,
     })
+}
+
+/// Write the read-only scope's policy. Only such a launch creates it.
+fn materialize_read_only_scope(coven_home: &Path) -> Result<PathBuf> {
+    let directory = absolute_path(coven_home)?.join(POLICY_DIR);
+    materialize_file(
+        &directory,
+        READ_ONLY_SCOPE_POLICY_FILE,
+        &read_only_scope_policy(),
+    )
 }
 
 /// Write the fast-mode copy of one policy file. Only a launch that asks for
@@ -401,18 +546,169 @@ mod tests {
     }
 
     #[test]
-    fn the_read_only_policy_keeps_the_refusals_and_allows_nothing() {
+    fn the_read_only_policy_keeps_the_refusals_and_adds_edits_and_mcp() {
         let full: Value = serde_json::from_str(POLICY).unwrap();
         let read_only: Value = serde_json::from_str(read_only_policy()).unwrap();
-        assert_eq!(read_only["permissions"]["allow"], json!([]));
-        assert_eq!(
-            read_only["permissions"]["deny"],
-            full["permissions"]["deny"]
-        );
-        // Nothing else differs.
+        let deny = json!([
+            "Bash(rm:*)",
+            "Bash(git push:*)",
+            "Bash(git tag:*)",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "mcp__*"
+        ]);
+        // Nothing else differs from the full policy. In particular the shell
+        // is not denied: review work runs `git` and `gh` in read-only turns.
         let mut expected = full;
         expected["permissions"]["allow"] = json!([]);
+        expected["permissions"]["deny"] = deny;
         assert_eq!(read_only, expected);
+
+        // The fast copy has the same rules.
+        let home = tempfile::tempdir().unwrap();
+        let fast = materialize_fast(home.path(), true).unwrap();
+        let fast: Value = serde_json::from_str(&fs::read_to_string(fast).unwrap()).unwrap();
+        expected[FAST_MODE_KEY] = json!(true);
+        assert_eq!(fast, expected);
+    }
+
+    #[test]
+    fn the_read_only_scope_policy_also_denies_the_shell_and_outside_actions() {
+        let policy: Value = serde_json::from_str(&read_only_scope_policy()).unwrap();
+        assert_eq!(
+            policy,
+            json!({
+                "permissions": {
+                    "allow": [],
+                    "ask": [],
+                    "deny": [
+                        "Bash(rm:*)",
+                        "Bash(git push:*)",
+                        "Bash(git tag:*)",
+                        "Edit",
+                        "Write",
+                        "NotebookEdit",
+                        "mcp__*",
+                        "Bash",
+                        "PowerShell",
+                        "Monitor",
+                        "Agent",
+                        "Workflow",
+                        "WebFetch",
+                        "WebSearch",
+                        "CronCreate",
+                        "RemoteTrigger",
+                        "SendMessage",
+                        "PushNotification"
+                    ],
+                    "additionalDirectories": []
+                },
+                "disableAllHooks": true,
+                "disableSkillShellExecution": true
+            })
+        );
+    }
+
+    #[test]
+    fn a_read_only_scope_gets_its_own_file_and_no_operator_mcp_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".claude.json");
+        fs::write(
+            &config,
+            r#"{"mcpServers":{"tracker":{"command":"tracker"}}}"#,
+        )
+        .unwrap();
+        let launch = |policy: &LaunchPolicy, fast_mode| {
+            super::additions(
+                Target::Claude,
+                home.path(),
+                Some(&config),
+                HarnessLaunchOptions {
+                    launch_policy: Some(policy),
+                    fast_mode,
+                    ..HarnessLaunchOptions::default()
+                },
+            )
+        };
+        let directory = home.path().join("policy");
+        let file = directory.join("claude-settings-read-only-scope.json");
+
+        // A dispatch's enforced read-only keeps its servers and its own file,
+        // and does not create the scope's.
+        let dispatched = launch(
+            &LaunchPolicy::EnforcedPermission(Permission::ReadOnly),
+            false,
+        )
+        .unwrap();
+        assert_eq!(dispatched.args[0], "--mcp-config");
+        assert_eq!(
+            dispatched.args[5],
+            directory
+                .join("claude-settings-read-only.json")
+                .to_str()
+                .unwrap()
+        );
+        assert!(!file.exists());
+
+        let scoped = launch(&LaunchPolicy::ReadOnlyScope, false).unwrap();
+        assert_eq!(
+            scoped.args,
+            [
+                "--setting-sources",
+                "project",
+                "--settings",
+                file.to_str().unwrap()
+            ]
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), read_only_scope_policy());
+        assert!(launch(&LaunchPolicy::ReadOnlyScope, true).is_err());
+    }
+
+    #[test]
+    fn a_read_only_scope_refuses_project_settings_that_run_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let repository = temp.path().join("repository");
+        let project = repository.join("crate");
+        fs::create_dir_all(project.join(".claude")).unwrap();
+        fs::create_dir_all(repository.join(".claude")).unwrap();
+        fs::create_dir_all(repository.join(".git")).unwrap();
+        fs::create_dir_all(temp.path().join(".claude")).unwrap();
+        let own = project.join(".claude").join("settings.json");
+        let inherited = repository.join(".claude").join("settings.json");
+        let outside = temp.path().join(".claude").join("settings.json");
+        let hooks = r#"{"hooks":{"PreToolUse":[{"hooks":[]}]}}"#;
+
+        refuse_project_commands(&project).unwrap();
+        for harmless in [
+            r#"{"permissions":{"allow":["Edit","mcp__sanity__patch_documents"]}}"#,
+            r#"{"hooks":{},"enabledPlugins":{"a@b":false},"apiKeyHelper":null}"#,
+        ] {
+            fs::write(&own, harmless).unwrap();
+            refuse_project_commands(&project).unwrap();
+        }
+        for (settings, key) in [
+            (hooks, "hooks"),
+            (r#"{"hooks":["unexpected"]}"#, "hooks"),
+            (r#"{"enabledPlugins":{"a@b":true}}"#, "enabledPlugins"),
+            (r#"{"apiKeyHelper":"./key.sh"}"#, "apiKeyHelper"),
+            (r#"{"statusLine":{"command":"x"}}"#, "statusLine"),
+        ] {
+            fs::write(&own, settings).unwrap();
+            let error = refuse_project_commands(&project).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}`")), "{settings}: {error}");
+        }
+        // A file nobody can check is not assumed to be harmless.
+        fs::write(&own, "not json").unwrap();
+        assert!(refuse_project_commands(&project).is_err());
+        fs::remove_file(&own).unwrap();
+
+        // The repository's settings count; those above it do not, or the
+        // operator's own `~/.claude` would refuse every project under home.
+        fs::write(&outside, hooks).unwrap();
+        refuse_project_commands(&project).unwrap();
+        fs::write(&inherited, hooks).unwrap();
+        assert!(refuse_project_commands(&project).is_err());
     }
 
     #[test]

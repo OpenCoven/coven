@@ -25,6 +25,8 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::harness::LaunchPolicy;
+
 /// The instance-wide scope every client resolves in v1.
 pub const INSTANCE_MAIN_SCOPE_KEY: &str = "instance:main";
 /// Decisions on epic #1183: Home runs on Claude stream mode and Nova fronts it.
@@ -42,6 +44,7 @@ pub const MAIN_SESSIONS_SCHEMA_SQL: &str = "
         reset_count INTEGER NOT NULL DEFAULT 0 CHECK (reset_count >= 0),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        permission TEXT,
         FOREIGN KEY (current_session_id) REFERENCES sessions(id) ON DELETE SET NULL
     );
 
@@ -50,26 +53,69 @@ pub const MAIN_SESSIONS_SCHEMA_SQL: &str = "
 ";
 
 const MAIN_SESSION_COLUMNS: &str = "scope_key, familiar_id, harness, project_root, \
-     conversation_id, current_session_id, reset_count, created_at, updated_at";
+     conversation_id, current_session_id, reset_count, created_at, updated_at, permission";
 
-/// Stores initialized before `project_root` existed gain the column here.
+/// Stores initialized before `project_root` or `permission` existed gain the
+/// columns here. A scope from before `permission` has none fixed.
 /// Idempotent; called from `initialize_store_schema` after the CREATE TABLE.
 pub fn ensure_main_session_columns(conn: &Connection) -> Result<()> {
     let mut statement = conn
         .prepare("PRAGMA table_info(main_sessions)")
         .context("failed to inspect main_sessions schema")?;
-    let has_project_root = statement
+    let columns = statement
         .query_map([], |row| row.get::<_, String>(1))
         .context("failed to query main_sessions schema")?
         .collect::<std::result::Result<Vec<_>, _>>()
-        .context("failed to read main_sessions schema")?
-        .iter()
-        .any(|column| column == "project_root");
-    if !has_project_root {
-        conn.execute("ALTER TABLE main_sessions ADD COLUMN project_root TEXT", [])
-            .context("failed to add main_sessions.project_root column")?;
+        .context("failed to read main_sessions schema")?;
+    for column in ["project_root", "permission"] {
+        if !columns.iter().any(|existing| existing == column) {
+            conn.execute(
+                &format!("ALTER TABLE main_sessions ADD COLUMN {column} TEXT"),
+                [],
+            )
+            .with_context(|| format!("failed to add main_sessions.{column} column"))?;
+        }
     }
     Ok(())
+}
+
+/// A permission fixed on a scope by its first turn. Nothing changes it
+/// afterwards, not even a reset: whoever trusts a scope to be read-only must
+/// not have to check again. A client that wants another permission uses
+/// another scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MainSessionPermission {
+    #[serde(rename = "read-only")]
+    ReadOnly,
+}
+
+impl MainSessionPermission {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "read-only" => Ok(Self::ReadOnly),
+            other => bail!("unsupported main session permission `{other}`; expected `read-only`"),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+        }
+    }
+
+    /// The policy every launch of the scope runs under.
+    pub fn launch_policy(self) -> LaunchPolicy {
+        match self {
+            Self::ReadOnly => LaunchPolicy::ReadOnlyScope,
+        }
+    }
+
+    /// Whether `harness` can hold the permission.
+    pub fn supports_harness(self, harness: &str) -> bool {
+        match self {
+            Self::ReadOnly => harness == "claude",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +142,10 @@ pub struct MainSessionRecord {
     pub reset_count: i64,
     pub created_at: String,
     pub updated_at: String,
+    /// `None` when the scope was created without one: its launches run in the
+    /// harness's default mode.
+    #[serde(default)]
+    pub permission: Option<MainSessionPermission>,
 }
 
 /// What a resolve did.
@@ -188,6 +238,18 @@ fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MainSessionRecor
         reset_count: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
+        // A value this build does not know is an error, never "no permission".
+        permission: row
+            .get::<_, Option<String>>(9)?
+            .map(|value| MainSessionPermission::parse(&value))
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    9,
+                    rusqlite::types::Type::Text,
+                    error.into(),
+                )
+            })?,
     })
 }
 
@@ -222,7 +284,7 @@ fn load_main_session(conn: &Connection, scope_key: &str) -> Result<MainSessionRe
 }
 
 /// Reads the pointer for `scope_key`, creating it when absent. `familiar_id`,
-/// `harness`, and `project_root` are only consulted on creation: an existing
+/// `harness`, `project_root` and `permission` are only consulted on creation: an existing
 /// pointer keeps what it was created with, because the conversation id it
 /// holds is meaningless to any other harness or root. Callers that want to
 /// switch must reset first.
@@ -232,6 +294,7 @@ pub fn resolve_main_session(
     familiar_id: Option<&str>,
     harness: &str,
     project_root: &str,
+    permission: Option<MainSessionPermission>,
     now: &str,
 ) -> Result<ResolvedMainSession> {
     validate_scope_key(scope_key)?;
@@ -255,15 +318,16 @@ pub fn resolve_main_session(
         .execute(
             "INSERT INTO main_sessions (
                 scope_key, familiar_id, harness, project_root, conversation_id,
-                current_session_id, reset_count, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?6)",
+                current_session_id, reset_count, created_at, updated_at, permission
+            ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6, ?6, ?7)",
             params![
                 scope_key,
                 familiar_id,
                 harness,
                 project_root,
                 new_conversation_id(),
-                now
+                now,
+                permission.map(MainSessionPermission::as_str)
             ],
         )
         .context("failed to create main session")?;
@@ -564,6 +628,7 @@ mod tests {
             None,
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap()
@@ -610,6 +675,7 @@ mod tests {
             Some("nova"),
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -631,6 +697,7 @@ mod tests {
             Some("cody"),
             "codex",
             "/tmp/home",
+            None,
             LATER,
         )
         .unwrap();
@@ -642,11 +709,19 @@ mod tests {
     fn resolve_rejects_bad_inputs_without_creating() {
         let (_temp, mut conn) = temp_store();
         assert!(
-            resolve_main_session(&mut conn, "Bad Key", None, "claude", "/tmp/home", NOW).is_err()
+            resolve_main_session(&mut conn, "Bad Key", None, "claude", "/tmp/home", None, NOW)
+                .is_err()
         );
-        assert!(
-            resolve_main_session(&mut conn, "instance:main", None, "  ", "/tmp/home", NOW).is_err()
-        );
+        assert!(resolve_main_session(
+            &mut conn,
+            "instance:main",
+            None,
+            "  ",
+            "/tmp/home",
+            None,
+            NOW
+        )
+        .is_err());
         assert!(get_main_session(&conn, "instance:main").unwrap().is_none());
     }
 
@@ -659,6 +734,7 @@ mod tests {
             Some("nova"),
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -668,6 +744,7 @@ mod tests {
             Some("cody"),
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -684,6 +761,7 @@ mod tests {
             None,
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -731,6 +809,7 @@ mod tests {
             None,
             "codex",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap()
@@ -777,6 +856,7 @@ mod tests {
             None,
             "codex",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap()
@@ -821,6 +901,7 @@ mod tests {
             None,
             "codex",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap()
@@ -879,6 +960,7 @@ mod tests {
             None,
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -904,6 +986,7 @@ mod tests {
             None,
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -951,6 +1034,7 @@ mod tests {
             Some("nova"),
             "claude",
             "/repo/a",
+            None,
             NOW,
         )
         .unwrap();
@@ -1021,6 +1105,7 @@ mod tests {
             None,
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -1070,13 +1155,23 @@ mod tests {
     #[test]
     fn delete_removes_only_the_named_pointer() {
         let (_temp, mut conn) = temp_store();
-        resolve_main_session(&mut conn, "instance:main", None, "claude", "/tmp/home", NOW).unwrap();
+        resolve_main_session(
+            &mut conn,
+            "instance:main",
+            None,
+            "claude",
+            "/tmp/home",
+            None,
+            NOW,
+        )
+        .unwrap();
         resolve_main_session(
             &mut conn,
             "familiar:cody:main",
             None,
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap();
@@ -1116,6 +1211,7 @@ mod tests {
             None,
             "claude",
             "/tmp/home",
+            None,
             NOW,
         )
         .unwrap()
@@ -1175,6 +1271,7 @@ mod tests {
                 None,
                 "claude",
                 "/tmp/home",
+                None,
                 NOW,
             )
             .unwrap();
@@ -1217,7 +1314,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(record.project_root, None);
+        assert_eq!(record.permission, None);
         assert_eq!(record.conversation_id, "c");
+    }
+
+    #[test]
+    fn a_fixed_permission_survives_every_rotation_and_an_unknown_one_fails_closed() {
+        let (_temp, mut conn) = temp_store();
+        let read_only = Some(MainSessionPermission::ReadOnly);
+        let scope = "familiar:astra:polaris";
+        let resolve = |conn: &mut Connection, permission| {
+            resolve_main_session(conn, scope, None, "claude", "/tmp/home", permission, NOW)
+                .unwrap()
+                .record
+        };
+        let created = resolve(&mut conn, read_only);
+        assert_eq!(created.permission, read_only);
+        // Creation settings are not reconsidered.
+        assert_eq!(resolve(&mut conn, None), created);
+
+        let reset =
+            reset_main_session(&mut conn, scope, &MainSessionSettings::default(), LATER).unwrap();
+        assert_eq!(reset.record.permission, read_only);
+        let StaleIdRotation::Rotated(rolled) = rotate_main_session_conversation(
+            &mut conn,
+            scope,
+            &reset.record.conversation_id,
+            LATER,
+        )
+        .unwrap() else {
+            panic!("the current id failed, so it must rotate");
+        };
+        assert_eq!(rolled.record.permission, read_only);
+
+        conn.execute("UPDATE main_sessions SET permission = 'newer'", [])
+            .unwrap();
+        assert!(get_main_session(&conn, scope).is_err());
     }
 
     #[test]
@@ -1232,8 +1364,10 @@ mod tests {
             reset_count: 0,
             created_at: NOW.into(),
             updated_at: NOW.into(),
+            permission: Some(MainSessionPermission::ReadOnly),
         };
         let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["permission"], "read-only");
         assert_eq!(json["scopeKey"], "instance:main");
         assert_eq!(json["projectRoot"], "/tmp/home");
         assert_eq!(json["conversationId"], "c");
