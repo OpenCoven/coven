@@ -24,7 +24,7 @@ await connector.send(channelId, {
   embed: {
     title: "Coven Channels smoke test",
     description: "If you see this, the harness-agnostic Discord connector works.",
-    color: 0x8e3dff,
+    color: 0x9386D0,
     author: { name: "OpenCoven" },
     timestamp: new Date().toISOString(),
   },
