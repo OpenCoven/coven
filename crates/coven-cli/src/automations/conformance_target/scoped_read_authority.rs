@@ -666,6 +666,22 @@ mod tests {
         check_vectors(observe);
     }
 
+    /// A reused path would abort its case: the store skips schema setup for a
+    /// path this process has already initialized (#2367). With three random
+    /// characters and no guard, 3,000 folders repeat a name all but surely.
+    #[test]
+    fn scratch_paths_are_never_reused_in_one_process() {
+        let mut seen = BTreeSet::new();
+        for _ in 0..3_000 {
+            let root = scoped_read_tempdir().unwrap();
+            assert!(
+                seen.insert(root.path().to_path_buf()),
+                "a scratch path was reused after {} folders",
+                seen.len()
+            );
+        }
+    }
+
     #[test]
     fn execution_error_names_the_failing_scenario() {
         let vectors: VectorSet = serde_json::from_str(VECTORS).unwrap();

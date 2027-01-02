@@ -4458,18 +4458,34 @@ fn scheduler_conformance_tempdir() -> Result<tempfile::TempDir, &'static str> {
 
 /// A scratch folder for one scoped read case. Its name is short because a
 /// channel's socket path, beneath it, has to fit in about 100 bytes.
+///
+/// Names that short repeat, and a folder that is gone does not stop its name
+/// from being drawn again. This process must not get a path twice: the store
+/// skips schema setup for a path it has already initialized, so the second
+/// case there would find no tables and abort (#2367).
 #[cfg(unix)]
 fn scoped_read_tempdir() -> Result<tempfile::TempDir, &'static str> {
+    static USED: std::sync::Mutex<BTreeSet<std::path::PathBuf>> =
+        std::sync::Mutex::new(BTreeSet::new());
     #[cfg(test)]
     let scratch = std::path::PathBuf::from("/tmp");
     #[cfg(not(test))]
     let scratch =
         std::env::var_os(CONFORMANCE_SCRATCH_ENV).ok_or("conformance suite execution failed")?;
-    tempfile::Builder::new()
-        .prefix("s")
-        .rand_bytes(3)
-        .tempdir_in(scratch)
-        .map_err(|_| "conformance suite execution failed")
+    loop {
+        let root = tempfile::Builder::new()
+            .prefix("s")
+            .rand_bytes(3)
+            .tempdir_in(&scratch)
+            .map_err(|_| "conformance suite execution failed")?;
+        let unused = USED
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(root.path().to_path_buf());
+        if unused {
+            return Ok(root);
+        }
+    }
 }
 
 #[cfg(not(test))]
