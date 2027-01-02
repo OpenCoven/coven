@@ -11142,6 +11142,26 @@ while :; do sleep 1; done
         );
     }
 
+    /// Writes a script through a short-lived shell, so this process never holds
+    /// a writable descriptor for it. Other tests fork concurrently, and a child
+    /// that inherits one makes executing the script fail with ETXTBSY (#1730).
+    #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+    fn write_script_without_inheritable_fd(path: &Path, contents: &str) -> Result<()> {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "printf '%s' \"$2\" > \"$1\"", "write-script"])
+            .arg(path)
+            .arg(contents)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .with_context(|| format!("spawning the writer for {}", path.display()))?;
+        anyhow::ensure!(
+            status.success(),
+            "writing {} failed: {status}",
+            path.display()
+        );
+        Ok(())
+    }
+
     #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
     fn run_native_stream_sigterm_case(fixture_lifetime_secs: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -11156,9 +11176,9 @@ while :; do sleep 1; done
         let fake_harness = temp_dir.path().join("long-lived-stream");
         let (cleanup, mut fixture_cleanup) =
             create_native_stream_sigterm_cleanup_handle(temp_dir.path())?;
-        std::fs::write(
+        write_script_without_inheritable_fd(
             &fake_harness,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 (
   exec 3< fixture-cleanup.fifo
