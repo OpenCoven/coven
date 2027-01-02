@@ -106,7 +106,7 @@ pub struct RoutineRecord {
     pub updated_at: String,
 }
 
-fn revision_from_row(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+pub(super) fn revision_from_row(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     let revision = row.get::<_, i64>(index)?;
     u64::try_from(revision).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(

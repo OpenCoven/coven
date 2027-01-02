@@ -36,6 +36,7 @@ pub mod ed25519_trust;
 pub mod health;
 pub mod import_legacy;
 pub mod inspection;
+pub(crate) mod journal;
 pub mod leadership;
 pub(crate) mod lease_cli;
 pub(crate) mod leases;

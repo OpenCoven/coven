@@ -204,6 +204,19 @@ pub fn capabilities() -> CapabilityCatalog {
                 ),
                 mission_envelopes: Some(crate::automations::missions::advertised_envelopes()),
             },
+            // This is an explicit owner grant, outside the v1 automation
+            // command envelope. Unsupported daemons must not offer it.
+            #[cfg(unix)]
+            Capability {
+                id: "coven.automations.journal",
+                label: "Cave journal context approval",
+                adapter: "coven-daemon",
+                status: CapabilityStatus::Available,
+                policy: CapabilityPolicy::RequiresApproval,
+                actions: vec![crate::automations::journal::ACTION],
+                variant_negotiation: None,
+                mission_envelopes: None,
+            },
             Capability {
                 id: "desktop.automation",
                 label: "Desktop automation adapters",
@@ -918,6 +931,30 @@ pub(crate) fn route_action_at(
                     automation_error(
                         crate::automations::contract::error::ErrorCode::Internal,
                         error,
+                    ),
+                ),
+            }
+        }
+        crate::automations::journal::ACTION => {
+            match crate::automations::journal::execute(&payload, conn, authority, recorded_at) {
+                Ok(result) => (
+                    200,
+                    ControlActionResponse {
+                        ok: true,
+                        accepted: true,
+                        action: action.to_owned(),
+                        status: ActionStatus::Completed,
+                        reason: None,
+                        error: None,
+                        result: Some(result),
+                        event: None,
+                    },
+                ),
+                Err(_) => (
+                    400,
+                    rejected_action(
+                        action,
+                        "journal request refused, check owner, revision, generation and script",
                     ),
                 ),
             }
@@ -3528,6 +3565,23 @@ mod tests {
             snapshot.extend(rows);
         }
         snapshot
+    }
+
+    #[test]
+    fn journal_capability_requires_owner_approval_on_supported_hosts() {
+        let profile = capabilities();
+        let grants = profile
+            .capabilities
+            .iter()
+            .filter(|cap| cap.actions.contains(&crate::automations::journal::ACTION))
+            .collect::<Vec<_>>();
+        assert_eq!(grants.len(), usize::from(cfg!(unix)));
+        for cap in grants {
+            assert_eq!(cap.id, "coven.automations.journal");
+            assert_eq!(cap.status, CapabilityStatus::Available);
+            assert_eq!(cap.policy, CapabilityPolicy::RequiresApproval);
+            assert_eq!(cap.actions, [crate::automations::journal::ACTION]);
+        }
     }
 
     #[test]
