@@ -5,6 +5,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub(crate) mod placement;
+pub(crate) const PLACEMENT: &str = "coven.psyche.role-catalog.v3";
 mod report_input;
 pub use report_input::InputProjection;
 pub(crate) use report_input::Report;
@@ -140,7 +142,9 @@ impl TryFrom<PairRequestWire> for PairRequest {
                 !review && known_digest(expected)
             }
             (PairProfile::RoleCatalogV1, None, Some(catalog)) => !review && catalog == CATALOG_V1,
-            (PairProfile::RoleCatalogV2, None, Some(catalog)) => review && catalog == CATALOG_V2,
+            (PairProfile::RoleCatalogV2 | PairProfile::Placement, None, Some(catalog)) => {
+                review && catalog == CATALOG_V2
+            }
             _ => false,
         };
         if !well_formed {
@@ -166,6 +170,8 @@ enum PairProfile {
     RoleCatalogV1,
     #[serde(rename = "coven.psyche.role-catalog.v2")]
     RoleCatalogV2,
+    #[serde(rename = "coven.psyche.role-catalog.v3")]
+    Placement,
 }
 
 impl PairRequest {
@@ -176,6 +182,7 @@ impl PairRequest {
             PairProfile::TwoLaneDigestV2 => OUTCOME_PAIR_PROFILE,
             PairProfile::RoleCatalogV1 => ROLE_CATALOG_PROFILE,
             PairProfile::RoleCatalogV2 => REVIEW_PROFILE,
+            PairProfile::Placement => PLACEMENT,
         }
     }
 
@@ -186,6 +193,7 @@ impl PairRequest {
             PairProfile::TwoLaneDigestV2 => OUTCOME_PAIR_VERSION,
             PairProfile::RoleCatalogV1 => ROLE_CATALOG_VERSION,
             PairProfile::RoleCatalogV2 => REVIEW_VERSION,
+            PairProfile::Placement => "role-catalog.3",
         }
     }
 
@@ -205,7 +213,7 @@ impl PairRequest {
                 .is_some_and(|expected| expected != text_digest(&self.text))
                 .then_some(("verifier", "expectation_mismatch")),
             // The proposal is the signed text, and the reviewer rejects only an empty one.
-            PairProfile::RoleCatalogV2 => self
+            PairProfile::RoleCatalogV2 | PairProfile::Placement => self
                 .text
                 .is_empty()
                 .then_some(("reviewer", REVIEW_REJECTED)),
@@ -532,7 +540,13 @@ pub(crate) struct Catalog {
     roles: [CatalogRole; 2],
 }
 
-static CATALOGS: [Catalog; 2] = [
+static CATALOGS: [Catalog; 3] = [
+    Catalog {
+        profile: PLACEMENT,
+        operation: "propose-then-review",
+        pin: CATALOG_V2,
+        roles: CATALOG_V2_ROLES,
+    },
     Catalog {
         profile: ROLE_CATALOG_PROFILE,
         operation: "sha256-then-verify",
@@ -1019,6 +1033,21 @@ impl RoleCatalog {
         }))
     }
 
+    fn bound(&self, invocation: &Value, granted: &[&str]) -> Result<Value> {
+        let mut admitted = self
+            .admitted(granted)
+            .ok_or_else(|| anyhow::anyhow!("unadmitted catalog"))?;
+        if self.catalog.profile == PLACEMENT {
+            anyhow::ensure!(
+                invocation["profile"] == PLACEMENT && invocation["workerEnrollment"] == self.signed,
+                "changed enrollment"
+            );
+            admitted["schema_version"] = json!("psyche.experimental.role_assignment.v2");
+            admitted["familiar_selections"] = placement::verified(invocation)?;
+        }
+        Ok(admitted)
+    }
+
     /// The assignment digest of one lane of `execution` under this catalog. It commits
     /// the catalog and the admitted set, as every assignment of a role-catalog result
     /// does. An enrollment Psyche has to deny admits no set, so it has no assignment.
@@ -1031,9 +1060,7 @@ impl RoleCatalog {
         granted: &[&str],
     ) -> Result<String> {
         anyhow::ensure!(lane < 2, "unknown worker lane");
-        let admitted = self
-            .admitted(granted)
-            .ok_or_else(|| anyhow::anyhow!("role-catalog enrollment admits no worker"))?;
+        let admitted = self.bound(invocation, granted)?;
         Workers::assignment(
             self.catalog.profile,
             invocation,
@@ -1091,10 +1118,12 @@ impl RoleCatalog {
         result: &Value,
         granted: &[&str],
     ) -> Result<bool> {
-        if self.catalog.profile != REVIEW_PROFILE || request.profile() != REVIEW_PROFILE {
+        if !matches!(self.catalog.profile, REVIEW_PROFILE | PLACEMENT)
+            || request.profile() != self.catalog.profile
+        {
             return Ok(false);
         }
-        let Some(admitted) = self.admitted(granted) else {
+        let Ok(admitted) = self.bound(invocation, granted) else {
             return Ok(false);
         };
         let admitted = digest(&admitted)?;
@@ -1120,7 +1149,7 @@ impl RoleCatalog {
             "outcome": "succeeded",
             "role": "implementer",
             "assignmentDigest": Workers::assignment(
-                REVIEW_PROFILE, invocation, result, &descriptor["workers"][0], None,
+                self.catalog.profile, invocation, result, &descriptor["workers"][0], None,
                 Some(&commitments),
             )?,
             "outputDigest": proposal,
@@ -1128,7 +1157,7 @@ impl RoleCatalog {
         });
         let dependency = digest(&implementer)?;
         let lane = Workers::assignment(
-            REVIEW_PROFILE,
+            self.catalog.profile,
             invocation,
             result,
             &descriptor["workers"][1],
@@ -1144,7 +1173,7 @@ impl RoleCatalog {
             "entryDigest": entries[1]
         });
         let mut expected = json!({
-            "profile": REVIEW_RESULT,
+            "profile": if self.catalog.profile==PLACEMENT {"psyche.automation.role-catalog-result.v3"} else {REVIEW_RESULT},
             "producerInstance": invocation["producerInstance"],
             "invocationKey": invocation["invocationKey"],
             "attemptId": invocation["attemptId"],
