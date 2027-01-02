@@ -882,6 +882,10 @@ fn unreadable_corrupt_and_permission_denied_stores_report_typed_startup_diagnost
     Ok(())
 }
 
+/// Hang guard for a child that never reports its blocked store open. It is not
+/// a startup budget: a throttled macOS host needed about 10 s.
+const STORE_BUSY_REPORT_LIMIT: Duration = Duration::from_secs(45);
+
 #[test]
 fn write_locked_wal_store_startup_timeout_handles_both_lock_release_timings() -> Result<()> {
     use rusqlite::{Connection, ErrorCode};
@@ -982,12 +986,12 @@ fn write_locked_wal_store_startup_timeout_handles_both_lock_release_timings() ->
                 std::thread::sleep(Duration::from_millis(100));
             }
         } else {
-            // Hold past the child's own 5 s SQLite busy_timeout so the child
-            // fails store initialization with SQLITE_BUSY and exits stopped.
-            std::thread::sleep(Duration::from_millis(2500));
-            writer.execute_batch("ROLLBACK;")?;
-            drop(writer);
-            let observe_deadline = Instant::now() + Duration::from_secs(5);
+            // Hold the lock until the child itself reports SQLITE_BUSY, then
+            // release. SQLite's busy handler adds up the delays it asked for,
+            // not the time that passed, so a runner that oversleeps stretches
+            // the child's 5 s budget well past 5 s. Releasing after a fixed
+            // delay let that child take the lock and start (#2359).
+            let observe_deadline = Instant::now() + STORE_BUSY_REPORT_LIMIT;
             let mut saw_store_busy = false;
             while Instant::now() < observe_deadline {
                 if let Ok(log) = fs::read_to_string(home.join("daemon-recovery.log")) {
@@ -998,6 +1002,8 @@ fn write_locked_wal_store_startup_timeout_handles_both_lock_release_timings() ->
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            writer.execute_batch("ROLLBACK;")?;
+            drop(writer);
             assert!(
                 saw_store_busy,
                 "child failing on prolonged write lock must record code=store-busy"
